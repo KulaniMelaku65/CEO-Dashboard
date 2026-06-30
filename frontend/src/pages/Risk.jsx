@@ -1,22 +1,31 @@
 import {
-  AreaChart, Area, XAxis, YAxis, CartesianGrid,
-  Tooltip, ResponsiveContainer
+  AreaChart, Area, BarChart, Bar, XAxis, YAxis,
+  CartesianGrid, Tooltip, ResponsiveContainer, Cell
 } from 'recharts'
 import KpiCard from '../components/KpiCard.jsx'
-import { fmtETB, fmtNum, fmtPct } from '../lib/fmt.js'
+import { fmtETB } from '../lib/fmt.js'
 
-export default function Risk({ data }) {
-  const lp       = data.lending?.loanPortfolio
-  const bankDaily = data.cashflow?.bankDaily
+export default function Risk({ data: snapData }) {
+  const ss = snapData.risk || {}
 
-  const bankData = (bankDaily?.labels || []).map((label, i) => ({
+  const rarLTM      = ss.riskAdjRevenueLTM
+  const netProfVal  = ss.netProfitBeforeTax
+  const opIncVal    = ss.opIncome
+  const rarTrend    = ss.riskAdjRevenueYTD || []
+  const provTrend   = ss.provisionTrend || []
+  const provPct     = ss.provisionPct
+
+  const capDep    = ss.capitalDeployment
+  const committed = capDep?.committed
+  const deployed  = capDep?.deployed
+  const undrawn   = capDep?.undrawn
+  const deployPct = committed ? (deployed / committed * 100) : null
+
+  const bankDaily = snapData.cashflow?.bankDaily
+  const bankData  = (bankDaily?.labels || []).map((label, i) => ({
     label,
     Balance: bankDaily.balances?.[i] || 0,
   }))
-
-  const overdueBorrowerRate = lp?.activeBorrowers
-    ? (lp.overdueBorrowers / lp.activeBorrowers) * 100
-    : 0
 
   return (
     <div className="space-y-6">
@@ -25,91 +34,117 @@ export default function Risk({ data }) {
         <p className="text-xs text-muted font-medium">Credit risk indicators, portfolio quality, and cash position</p>
       </div>
 
-      {lp ? (
-        <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <KpiCard
-              label="PAR > 30 Days"
-              value={fmtPct(lp.parPct)}
-              sub="Portfolio at risk"
-              trend={lp.parPct > 5 ? 'down' : 'up'}
-              accent={lp.parPct > 5 ? '#E5544B' : '#2EBD85'}
-            />
-            <KpiCard
-              label="Overdue Balance"
-              value={`ETB ${fmtETB(lp.overdueBalance)}`}
-              sub="Past-due outstanding"
-              accent="#E5544B"
-            />
-            <KpiCard
-              label="Overdue Borrowers"
-              value={fmtNum(lp.overdueBorrowers)}
-              sub={`of ${fmtNum(lp.activeBorrowers)} active`}
-              trend="down"
-            />
-            <KpiCard
-              label="Gross Portfolio"
-              value={`ETB ${fmtETB(lp.grossPortfolio)}`}
-              sub="Total outstanding"
-            />
-          </div>
+      {/* KPIs */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+        <KpiCard
+          label="Risk-Adj. Revenue (LTM)"
+          value={rarLTM != null ? `ETB ${fmtETB(rarLTM)}` : '—'}
+          sub="Last 12 months"
+          trend={rarLTM != null ? (rarLTM > 0 ? 'up' : 'down') : null}
+          accent={rarLTM != null ? (rarLTM > 0 ? '#2EBD85' : '#E5544B') : undefined}
+        />
+        <KpiCard
+          label="Net Profit Before Tax"
+          value={netProfVal != null ? `ETB ${fmtETB(netProfVal)}` : '—'}
+          sub="YTD"
+          trend={netProfVal != null ? (netProfVal > 0 ? 'up' : 'down') : null}
+        />
+        <KpiCard
+          label="Total Operating Income"
+          value={opIncVal != null ? `ETB ${fmtETB(opIncVal)}` : '—'}
+          sub="YTD"
+          trend="up"
+        />
+        <KpiCard
+          label="Capital Deployed"
+          value={deployed != null ? `ETB ${fmtETB(deployed)}` : '—'}
+          sub={deployPct != null ? `${deployPct.toFixed(1)}% of committed` : 'of committed capital'}
+          trend="up"
+        />
+        <KpiCard
+          label="Provision Rate"
+          value={provPct != null ? `${provPct}%` : '—'}
+          sub="Latest month · provision / revenue"
+          trend={provPct != null ? (provPct > 10 ? 'down' : 'up') : null}
+          accent={provPct != null ? (provPct > 10 ? '#E5544B' : provPct > 5 ? '#EB7D23' : '#2EBD85') : undefined}
+        />
+      </div>
 
-          {/* Risk indicator bars */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        {/* Capital Deployment breakdown */}
+        {capDep && (
           <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
-            <h3 className="text-sm font-bold text-navy mb-5">Portfolio Risk Indicators</h3>
-            <div className="space-y-5">
-              {[
-                {
-                  label: 'Portfolio at Risk (PAR > 30)',
-                  value: lp.parPct,
-                  threshold: 5,
-                  max: 25,
-                  unit: '%',
-                },
-                {
-                  label: 'Overdue Borrower Rate',
-                  value: overdueBorrowerRate,
-                  threshold: 10,
-                  max: 40,
-                  unit: '%',
-                },
-              ].map(ind => {
-                const barW = Math.min((ind.value / ind.max) * 100, 100)
-                const bad  = ind.value > ind.threshold
-                const color = bad ? '#E5544B' : '#2EBD85'
-                return (
-                  <div key={ind.label}>
-                    <div className="flex justify-between text-xs font-semibold mb-2">
-                      <span className="text-navy">{ind.label}</span>
-                      <span style={{ color }}>
-                        {ind.value.toFixed(2)}{ind.unit}
-                        &nbsp;{bad ? '⚠ Above threshold' : '✓ Within limits'}
-                      </span>
-                    </div>
-                    <div className="relative h-3 rounded-full overflow-hidden bg-bg">
-                      <div className="h-full rounded-full transition-all" style={{ width: `${barW}%`, background: color }} />
-                      {/* threshold marker */}
-                      <div
-                        className="absolute top-0 bottom-0 w-0.5 bg-muted/40"
-                        style={{ left: `${(ind.threshold / ind.max) * 100}%` }}
-                      />
-                    </div>
-                    <p className="text-[10px] text-muted mt-1">
-                      Threshold: {ind.threshold}{ind.unit} &nbsp;|&nbsp; Scale max: {ind.max}{ind.unit}
-                    </p>
-                  </div>
-                )
-              })}
-            </div>
+            <h3 className="text-sm font-bold text-navy mb-4">Capital Deployment (ETB)</h3>
+            <ResponsiveContainer width="100%" height={200}>
+              <BarChart
+                data={[
+                  { name: 'Committed', value: committed },
+                  { name: 'Deployed',  value: deployed  },
+                  { name: 'Undrawn',   value: undrawn   },
+                ]}
+                margin={{ top: 4, right: 4, left: 0, bottom: 0 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#E3E9F2" vertical={false} />
+                <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} />
+                <YAxis tickFormatter={v => fmtETB(v)} tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} width={50} />
+                <Tooltip formatter={v => [`ETB ${fmtETB(v, 2)}`]} contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #E3E9F2' }} />
+                <Bar dataKey="value" radius={[4, 4, 0, 0]} maxBarSize={40}>
+                  <Cell fill="#02404F" />
+                  <Cell fill="#2EBD85" />
+                  <Cell fill="#EB7D23" />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
           </div>
-        </>
-      ) : (
-        <div className="bg-white rounded-2xl border border-border p-8 text-center text-muted text-sm">
-          Loan portfolio data not available. Sync from Business Central with lending module enabled.
+        )}
+
+        {/* YTD Risk-Adjusted Revenue trend */}
+        {rarTrend.length > 0 && (
+          <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
+            <h3 className="text-sm font-bold text-navy mb-4">YTD Risk-Adjusted Revenue (ETB)</h3>
+            <ResponsiveContainer width="100%" height={200}>
+              <AreaChart data={rarTrend} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="rarGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#1FB6A6" stopOpacity={0.2} />
+                    <stop offset="95%" stopColor="#1FB6A6" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E3E9F2" vertical={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} />
+                <YAxis tickFormatter={v => fmtETB(v)} tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} width={50} />
+                <Tooltip formatter={v => [`ETB ${fmtETB(v, 2)}`]} contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #E3E9F2' }} />
+                <Area type="monotone" dataKey="Revenue" stroke="#1FB6A6" strokeWidth={2.5} fill="url(#rarGrad)" dot={{ fill: '#1FB6A6', r: 3.5, strokeWidth: 0 }} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
+
+      {/* Monthly Provision Trend */}
+      {provTrend.length > 0 && (
+        <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
+          <h3 className="text-sm font-bold text-navy mb-1">Monthly Provision Rate (%) — Credit Risk Indicator</h3>
+          <p className="text-[10px] text-muted font-medium mb-3">Provision ÷ Revenue · FY 2026 · from Superset · lower is better</p>
+          <ResponsiveContainer width="100%" height={220}>
+            <AreaChart data={provTrend} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
+              <defs>
+                <linearGradient id="provGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#E5544B" stopOpacity={0.2} />
+                  <stop offset="95%" stopColor="#E5544B" stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="#E3E9F2" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} />
+              <YAxis tickFormatter={v => `${v}%`} tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} width={40} />
+              <Tooltip formatter={(v, n) => [n === 'ProvPct' ? `${v}%` : `ETB ${fmtETB(v, 2)}`, n === 'ProvPct' ? 'Provision %' : n]} contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #E3E9F2' }} />
+              <Area type="monotone" dataKey="ProvPct" stroke="#E5544B" strokeWidth={2.5} fill="url(#provGrad)" dot={{ fill: '#E5544B', r: 3.5, strokeWidth: 0 }} />
+            </AreaChart>
+          </ResponsiveContainer>
         </div>
       )}
 
-      {/* Daily cash balance */}
+      {/* Daily cash balance from BC */}
       {bankData.length > 0 && (
         <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
           <h3 className="text-sm font-bold text-navy mb-4">Daily Bank Cash Balance (ETB)</h3>
@@ -117,15 +152,15 @@ export default function Risk({ data }) {
             <AreaChart data={bankData} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
               <defs>
                 <linearGradient id="cashGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#1FB6A6" stopOpacity={0.18} />
-                  <stop offset="95%" stopColor="#1FB6A6" stopOpacity={0} />
+                  <stop offset="5%" stopColor="#02404F" stopOpacity={0.15} />
+                  <stop offset="95%" stopColor="#02404F" stopOpacity={0} />
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="#E3E9F2" vertical={false} />
               <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} />
               <YAxis tickFormatter={v => fmtETB(v)} tick={{ fontSize: 10, fill: '#6B7C93' }} axisLine={false} tickLine={false} width={50} />
               <Tooltip formatter={v => [`ETB ${fmtETB(v, 2)}`]} contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #E3E9F2' }} />
-              <Area type="monotone" dataKey="Balance" stroke="#1FB6A6" strokeWidth={2.5} fill="url(#cashGrad)" dot={false} />
+              <Area type="monotone" dataKey="Balance" stroke="#02404F" strokeWidth={2.5} fill="url(#cashGrad)" dot={false} />
             </AreaChart>
           </ResponsiveContainer>
         </div>
