@@ -1,4 +1,7 @@
+import { useState, useEffect } from 'react'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
+
+const MONTH_ORDER = ['January','February','March','April','May','June','July','August','September','October','November','December']
 
 function Sel({ label, value, onChange, options }) {
   return (
@@ -24,6 +27,7 @@ export default function PeopleOpsFilterBar({ data }) {
     filterVC, setFilterVC,
     filterSource, setFilterSource,
     filterMonth, setFilterMonth,
+    filterYear, setFilterYear,
     clearFilters, anyActive
   } = usePeopleOpsFilters()
 
@@ -66,20 +70,51 @@ export default function PeopleOpsFilterBar({ data }) {
     return [...set].sort().map(v => ({ value: v, label: v }))
   })()
 
-  // Available months — newest first
-  const allMonths = [...(ec.payrollMonths || [])].reverse().map(m => ({ value: m, label: m }))
+  // Available "Month Year" combos, e.g. "January 2025" — split into separate
+  // month-name and year option lists for the two dropdowns below.
+  const periods = ec.payrollMonths || []
+  const monthNames = MONTH_ORDER.filter(m => periods.some(p => p.startsWith(m + ' ')))
+    .map(m => ({ value: m, label: m }))
+  const years = [...new Set(periods.map(p => p.split(' ')[1]).filter(Boolean))]
+    .sort((a, b) => b - a)
+    .map(y => ({ value: y, label: y }))
+
+  // Local month/year selection, kept in sync with the shared filterMonth/filterYear values.
+  // Needs to be local (not derived on every render) so that selecting Month alone — before
+  // Year is also picked — visibly sticks instead of reverting (filterMonth itself can't
+  // represent "month picked, year not yet", it's only ever a full "Month Year" string or
+  // 'All'; filterYear can stand alone, which is exactly what lets a year-only selection —
+  // "show me all of 2025" — work without also requiring a specific month).
+  const [selMonth, setSelMonth] = useState('All')
+  const [selYear,  setSelYear]  = useState('All')
+
+  useEffect(() => {
+    if (filterMonth === 'All') { setSelMonth('All'); return }
+    const m = filterMonth.split(' ').slice(0, -1).join(' ')
+    setSelMonth(m || 'All')
+  }, [filterMonth])
+
+  useEffect(() => { setSelYear(filterYear) }, [filterYear])
+
+  const applyPeriod = (month, year) => {
+    setSelMonth(month)
+    setSelYear(year)
+    setFilterYear(year)
+    setFilterMonth(month !== 'All' && year !== 'All' ? `${month} ${year}` : 'All')
+  }
 
   return (
     <div className="bg-white rounded-2xl border border-border p-4 shadow-card">
       <div className="flex flex-wrap gap-4 items-end">
         <Sel label="Business Unit"   value={filterBU}     onChange={setFilterBU}     options={allBUs} />
         <Sel label="Employment Type" value={filterType}   onChange={setFilterType}   options={allEmployeeTypes} />
-        <Sel label="Hub / Country"   value={filterVC}     onChange={setFilterVC}     options={allVCs} />
+        <Sel label="Virtual Company" value={filterVC}     onChange={setFilterVC}     options={allVCs} />
         <Sel label="Budget Source"   value={filterSource} onChange={setFilterSource} options={[
           { value: 'KIFIYA', label: 'Kifiya' },
-          { value: 'SAFEE',  label: 'MSP / Programme' }
+          { value: 'SAFEE',  label: 'MSP/Program' }
         ]} />
-        <Sel label="Period (Month)"  value={filterMonth}  onChange={setFilterMonth}  options={allMonths} />
+        <Sel label="Month" value={selMonth} onChange={m => applyPeriod(m, selYear)} options={monthNames} />
+        <Sel label="Year"  value={selYear}  onChange={y => applyPeriod(selMonth, y)} options={years} />
         {anyActive && (
           <button
             onClick={clearFilters}
