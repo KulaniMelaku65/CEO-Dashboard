@@ -673,6 +673,19 @@ async function buildSnapshot(targetDate) {
     return hit ? hit[0] : 'Other';
   };
 
+  // Country rollup on top of the region buckets above — every Ethiopian region
+  // collapses to 'Ethiopia', foreign regions are already country names.
+  const REGION_TO_COUNTRY = {
+    'Addis Ababa': 'Ethiopia', 'Amhara': 'Ethiopia', 'Tigray': 'Ethiopia', 'Oromia': 'Ethiopia',
+    'SNNP': 'Ethiopia', 'Sidama': 'Ethiopia', 'Somali': 'Ethiopia', 'Diredawa': 'Ethiopia',
+    'South Africa': 'South Africa', 'Kenya': 'Kenya', 'Pakistan': 'Pakistan',
+  };
+  const normalizeCountry = (raw) => {
+    const region = normalizeRegion(raw);
+    if (!region) return null;
+    return REGION_TO_COUNTRY[region] || 'Other';
+  };
+
   // 'New' employees (recently onboarded, not yet transitioned to 'Active' in BC) count
   // as current headcount everywhere 'Active' does — same treatment, just a different
   // BC-side status label for someone who is genuinely on staff right now. BUT only once
@@ -763,6 +776,7 @@ async function buildSnapshot(targetDate) {
       employeeType:   r.employeeType  || '',
       virtualCompany: r.virtualCompany || '',
       region:         normalizeRegion(r.Employee_Location),
+      country:        normalizeCountry(r.Employee_Location),
       isHQ:           (r.Employee_Location || '').trim().toUpperCase().includes('HQ')
     });
 
@@ -792,6 +806,7 @@ async function buildSnapshot(targetDate) {
   // no location set or that don't match a known region are excluded rather than
   // dumped into a misleading "Unknown" bucket.
   const hrByLocation = {};
+  const hrByCountry  = {};
   let hqCount = 0, fieldCount = 0;
   headcountRows.forEach(r => {
     if (r.employeeStatus && !isActiveStatus(r.employeeStatus, r.AuxiliaryIndex1)) return;
@@ -799,10 +814,15 @@ async function buildSnapshot(targetDate) {
     const region = normalizeRegion(rawLoc);
     if (!region) return;
     hrByLocation[region] = (hrByLocation[region] || 0) + 1;
+    const country = REGION_TO_COUNTRY[region] || 'Other';
+    hrByCountry[country] = (hrByCountry[country] || 0) + 1;
     if (rawLoc.toUpperCase().includes('HQ')) hqCount++; else fieldCount++;
   });
   const byLocation = Object.entries(hrByLocation)
     .map(([region, count]) => ({ region, count }))
+    .sort((a, b) => b.count - a.count);
+  const byCountry = Object.entries(hrByCountry)
+    .map(([country, count]) => ({ country, count }))
     .sort((a, b) => b.count - a.count);
   const hqFieldSplit = { hq: hqCount, field: fieldCount };
 
@@ -904,8 +924,14 @@ async function buildSnapshot(targetDate) {
   // payroll-source distinction, not Permanent/Contract/etc) and were undercounting
   // hr.headcountEvolution[].byType relative to the bucket's real total count.
   const typeByEmpNo = {};
+  // employeeNo → Agent (boolean), from KFT_Employee_Headcount's explicit 'Agent' column.
+  // "Turnover Rate w/o Agents" excludes whoever this flags, not employeeType — Agents
+  // aren't the same population as Individual Consultants. Same full (all-statuses)
+  // coverage as typeByEmpNo above, so it's usable as a historical-bucket fallback too.
+  const agentByEmpNo = {};
   headcountRows.forEach(r => {
     if (r.AuxiliaryIndex1 && r.employeeType) typeByEmpNo[r.AuxiliaryIndex1] = r.employeeType;
+    if (r.AuxiliaryIndex1) agentByEmpNo[r.AuxiliaryIndex1] = !!r.Agent;
   });
 
   const vcByEmpNo = {};
@@ -950,7 +976,7 @@ async function buildSnapshot(targetDate) {
     // Last bucket = the current month: tally directly from headcountRows (the employee
     // table), the same source and same values already shown when no month filter is applied.
     if (i === months12.length - 1) {
-      let male = 0, female = 0, eth = 0, hub = 0;
+      let male = 0, female = 0, eth = 0, hub = 0, agents = 0;
       const byBU = {}, byType = {}, byJobTitle = {};
       // roster — one tagged entry per counted employee this month, used by the frontend to
       // recompute a BU/Type/VC-filtered average headcount for turnover (the byBU/byType maps
@@ -961,17 +987,19 @@ async function buildSnapshot(targetDate) {
         const g = cleanGender(r.gender);
         if (g === 'Male') male++; else if (g === 'Female') female++;
         if (r.virtualCompany === 'ETH') eth++; else if (r.virtualCompany === 'HUB') hub++;
+        const isAgent = !!r.Agent;
+        if (isAgent) agents++;
         const sc = r.businessUnitDept || 'Unknown';
         const buCode = sectionToDept[sc] || sc;
         bumpBU(byBU, buCode, r.virtualCompany, g, r.employeeType);
         bumpGenderMap(byType, r.employeeType, g);
         bumpGenderMap(byJobTitle, r.jobTitle, g);
-        roster.push({ no: r.AuxiliaryIndex1, buCode, type: r.employeeType || 'Unknown', vc: r.virtualCompany || 'Unknown' });
+        roster.push({ no: r.AuxiliaryIndex1, buCode, type: r.employeeType || 'Unknown', vc: r.virtualCompany || 'Unknown', isAgent });
       });
-      return { label: m.label, count: activeNosSet.size, male, female, eth, hub, byBU, byType, byJobTitle, roster };
+      return { label: m.label, count: activeNosSet.size, male, female, eth, hub, agents, byBU, byType, byJobTitle, roster };
     }
 
-    let count = 0, male = 0, female = 0, eth = 0, hub = 0;
+    let count = 0, male = 0, female = 0, eth = 0, hub = 0, agents = 0;
     const byBU = {}, byType = {};
     const roster = [];
     // No byJobTitle for past months — GetEmployee carries no job-title field at all
@@ -987,9 +1015,14 @@ async function buildSnapshot(targetDate) {
       const vc = vcByEmpNo[e.no];
       if (vc === 'ETH') eth++; else if (vc === 'HUB') hub++;
       const type = e.employeeType || typeByEmpNo[e.no];
+      // Agent is only carried by headcountRows (KFT_Employee_Headcount), which has no
+      // per-month history — agentByEmpNo[e.no] is that source's current/latest value used
+      // as a best-effort fallback for past months, same limitation as typeByEmpNo above.
+      const isAgent = agentByEmpNo[e.no] || false;
+      if (isAgent) agents++;
       bumpBU(byBU, buByEmpNo[e.no], vc, g, type);
       bumpGenderMap(byType, type, g);
-      roster.push({ no: e.no, buCode: buByEmpNo[e.no] || 'Unknown', type: type || 'Unknown', vc: vc || 'Unknown' });
+      roster.push({ no: e.no, buCode: buByEmpNo[e.no] || 'Unknown', type: type || 'Unknown', vc: vc || 'Unknown', isAgent });
     });
     empHist.forEach(e => {
       if (activeNosSet.has(e.employeeNo)) return; // already counted above
@@ -1011,11 +1044,13 @@ async function buildSnapshot(targetDate) {
       // a payroll-source distinction, not Permanent/Contract/etc) — fall back to the
       // unfiltered headcountRows lookup, which now covers departed people too.
       const type = typeByEmpNo[e.employeeNo];
+      const isAgent = agentByEmpNo[e.employeeNo] || false;
+      if (isAgent) agents++;
       bumpBU(byBU, buCode, vc, g, type);
       bumpGenderMap(byType, type, g);
-      roster.push({ no: e.employeeNo, buCode, type: type || 'Unknown', vc: vc || 'Unknown' });
+      roster.push({ no: e.employeeNo, buCode, type: type || 'Unknown', vc: vc || 'Unknown', isAgent });
     });
-    return { label: m.label, count, male, female, eth, hub, byBU, byType, byJobTitle: {}, roster };
+    return { label: m.label, count, male, female, eth, hub, agents, byBU, byType, byJobTitle: {}, roster };
   });
 
   // ── Turnover rate (last 12 months) ──────────────────────────────────────────
@@ -1060,21 +1095,18 @@ async function buildSnapshot(targetDate) {
     };
   });
 
-  // Trailing-12-month aggregate turnover rate, plus a variant that excludes Individual
-  // Consultants from the headcount base. empHist (the leavers source above) has no
-  // employeeType field and in practice almost never contains consultants at all — they
-  // exit via payroll simply stopping, not a formal separation record — so the leavers
-  // count is already consultant-free; only the headcount denominator differs here.
+  // Trailing-12-month aggregate turnover rate, plus a variant that excludes Agents
+  // (KFT_Employee_Headcount's explicit 'Agent' flag — a distinct population from Individual
+  // Consultants) from the headcount base. empHist (the leavers source above) has no Agent
+  // field and in practice almost never contains agents at all — they exit via payroll simply
+  // stopping, not a formal separation record — so the leavers count is already agent-free;
+  // only the headcount denominator differs here.
   const totalLeavers12mo = turnover.reduce((s, t) => s + t.leavers, 0);
   const avgHeadcount12mo = headcountEvolution.length > 0
     ? headcountEvolution.reduce((s, m) => s + m.count, 0) / headcountEvolution.length
     : 0;
   const avgNonAgentHeadcount12mo = headcountEvolution.length > 0
-    ? headcountEvolution.reduce((s, m) => {
-        const agents = m.byType?.['Individual Consultant'];
-        const agentCount = agents ? (agents.male || 0) + (agents.female || 0) : 0;
-        return s + (m.count - agentCount);
-      }, 0) / headcountEvolution.length
+    ? headcountEvolution.reduce((s, m) => s + (m.count - (m.agents || 0)), 0) / headcountEvolution.length
     : 0;
   const turnoverRate12mo         = avgHeadcount12mo > 0 ? +((totalLeavers12mo / avgHeadcount12mo) * 100).toFixed(1) : 0;
   const turnoverRateNoAgents12mo = avgNonAgentHeadcount12mo > 0 ? +((totalLeavers12mo / avgNonAgentHeadcount12mo) * 100).toFixed(1) : 0;
@@ -1097,7 +1129,7 @@ async function buildSnapshot(targetDate) {
     });
   };
   const buildHistoricalBucket = (m) => {
-    let count = 0, male = 0, female = 0, eth = 0, hub = 0;
+    let count = 0, male = 0, female = 0, eth = 0, hub = 0, agents = 0;
     const byBU = {}, byType = {};
     const roster = [];
     employees.forEach(e => {
@@ -1110,9 +1142,11 @@ async function buildSnapshot(targetDate) {
       const vc = vcByEmpNo[e.no];
       if (vc === 'ETH') eth++; else if (vc === 'HUB') hub++;
       const type = e.employeeType || typeByEmpNo[e.no];
+      const isAgent = agentByEmpNo[e.no] || false;
+      if (isAgent) agents++;
       bumpBU(byBU, buByEmpNo[e.no], vc, g, type);
       bumpGenderMap(byType, type, g);
-      roster.push({ no: e.no, buCode: buByEmpNo[e.no] || 'Unknown', type: type || 'Unknown', vc: vc || 'Unknown' });
+      roster.push({ no: e.no, buCode: buByEmpNo[e.no] || 'Unknown', type: type || 'Unknown', vc: vc || 'Unknown', isAgent });
     });
     empHist.forEach(e => {
       if (activeNosSet.has(e.employeeNo)) return;
@@ -1128,11 +1162,13 @@ async function buildSnapshot(targetDate) {
       const sc = e.dimension2 || 'Unknown';
       const buCode = sectionToDept[sc] || sc;
       const type = typeByEmpNo[e.employeeNo];
+      const isAgent = agentByEmpNo[e.employeeNo] || false;
+      if (isAgent) agents++;
       bumpBU(byBU, buCode, vc, g, type);
       bumpGenderMap(byType, type, g);
-      roster.push({ no: e.employeeNo, buCode, type: type || 'Unknown', vc: vc || 'Unknown' });
+      roster.push({ no: e.employeeNo, buCode, type: type || 'Unknown', vc: vc || 'Unknown', isAgent });
     });
-    return { label: m.label, count, male, female, eth, hub, byBU, byType, byJobTitle: {}, roster };
+    return { label: m.label, count, male, female, eth, hub, agents, byBU, byType, byJobTitle: {}, roster };
   };
 
   const currentBucketLabel = months12[months12.length - 1].label;
@@ -1169,11 +1205,7 @@ async function buildSnapshot(targetDate) {
     const totalLeavers = turnoverByYear[year].reduce((s, t) => s + t.leavers, 0);
     const avgHC = series.length > 0 ? series.reduce((s, m) => s + m.count, 0) / series.length : 0;
     const avgNonAgentHC = series.length > 0
-      ? series.reduce((s, m) => {
-          const agents = m.byType?.['Individual Consultant'];
-          const agentCount = agents ? (agents.male || 0) + (agents.female || 0) : 0;
-          return s + (m.count - agentCount);
-        }, 0) / series.length
+      ? series.reduce((s, m) => s + (m.count - (m.agents || 0)), 0) / series.length
       : 0;
     turnoverSummaryByYear[year] = {
       rate:         avgHC > 0 ? +((totalLeavers / avgHC) * 100).toFixed(1) : 0,
@@ -1194,6 +1226,7 @@ async function buildSnapshot(targetDate) {
     byDeptHierarchy,
     byVirtualCompany: Object.entries(hrByVirtualCo).map(([virtualCompany, count]) => ({ virtualCompany, count })).sort((a, b) => b.count - a.count),
     byLocation,
+    byCountry,
     hqFieldSplit,
     byJobTitle,
     seniorityList,
@@ -1238,12 +1271,10 @@ async function buildSnapshot(targetDate) {
       'KFT_Payroll_Cost',              // 0 stdPay
       'KFT_Prog_Payroll_Cost',         // 1 progPay
       'KFT_Consultant_Payroll_Cost',   // 2 consPay
-      'KFT_Payroll_Pension',           // 3 stdPension
-      'KFT_Prog_Payroll_Pension',      // 4 progPension
-      'KFT_Period_Trans_Verify',       // 5 stdPT  — raw component rows (KIFIYA)
-      'KFT_Prog_Period_Trans_Verify'   // 6 progPT — raw component rows (SAFEE)
+      'KFT_Period_Trans_Verify',       // 3 stdPT  — raw component rows (KIFIYA)
+      'KFT_Prog_Period_Trans_Verify'   // 4 progPT — raw component rows (SAFEE)
     ];
-    let [stdPay, progPay, consPay, stdPension, progPension, stdPT, progPT] = await Promise.all(
+    let [stdPay, progPay, consPay, stdPT, progPT] = await Promise.all(
       payrollQueryNames.map(name =>
         bcAvail
           ? bc(name).catch(err => {
@@ -1360,7 +1391,7 @@ async function buildSnapshot(targetDate) {
 
     const allPay = [
       ...stdPay.map(r  => ({ ...r, payrollSource: 'KIFIYA' })),
-      ...progPay.map(r => ({ ...r, payrollSource: 'SAFEE'  })),
+      ...progPay.map(r => ({ ...r, payrollSource: 'SAFEE', _isProgPay: true })),
       ...consPay.map(r => {
         // BC returns PascalCase field names matching the AL column definitions.
         // PayPeriod is "M-YYYY" (e.g. "9-2025") — convert to ISO "YYYY-MM-01" for date parsing.
@@ -1420,51 +1451,53 @@ async function buildSnapshot(targetDate) {
     if (allPay.length === 0 && (stdPay.length + progPay.length + consPay.length) > 0)
       console.warn(`  WARNING: payroll rows fetched but all filtered out — check BC_PAYROLL_START (${CONFIG.PAYROLL_START}) and status values`);
 
-    // Employer pension lookup: employeeNo|monthLabel → pension amount
-    // Sourced from KFT_Payroll_Pension (Period Transactions) and KFT_Prog_Payroll_Pension.
-    // Employer Amount may be stored as negative in BC; we take Math.abs().
+    // Employer pension = exactly 11% of Total Earning per employee per month.
+    // Derived from stdPay/progPay (Payroll Processing Lines) — no Period Transactions needed.
     const pensionByEmpMonth = {};
-    [...stdPension, ...progPension].forEach(r => {
-      if (!r.payrollPeriod || !r.employeeNo || !r.employerPension) return;
+    [...stdPay, ...progPay].forEach(r => {
+      if (!r.payrollPeriod || !r.employeeNo || !r.totalEarning) return;
       const d = new Date(r.payrollPeriod);
       if (isNaN(d.getTime())) return;
       const mthLbl = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
       const key = `${r.employeeNo}|${mthLbl}`;
-      pensionByEmpMonth[key] = (pensionByEmpMonth[key] || 0) + Math.abs(r.employerPension);
+      pensionByEmpMonth[key] = (pensionByEmpMonth[key] || 0) + Math.abs(Number(r.totalEarning)) * 0.11;
     });
 
     // ── Period Transactions component lookup ──────────────────────────────────
     // Q50228/50229 return one row per wage-type component per employee per period
-    // (no aggregation). We build two per-employee-per-month maps:
-    //   ptGrossByEmpMonth   — sum of positive Amount values = gross earnings from PT
-    //   ptEmployerByEmpMonth — sum of abs(Employer Amount) = all employer-side costs
-    //
-    // ptGross is compared against Lines.Total Earning in empPayMap below.
-    // Any gap (ptGross > linesEarning) represents pay components that exist in
-    // Period Transactions but are not captured in the Lines summary fields.
-    // ptEmployer replaces pensionByEmpMonth when PT data is available because it
-    // covers ALL employer-borne costs (pension + gratuity + any other employer items)
-    // and is filtered to committed batches, unlike the unfiltered pension queries.
-    // ptGrossByEmpMonth is keyed WITH payrollSource (KIFIYA for stdPT, SAFEE for progPT).
-    // Without the source in the key, an employee who is paid from more than one source in
-    // the same month (e.g. a Permanent staffer who is ALSO an Individual Consultant, like
-    // KFT0028) would have their much larger KIFIYA salary's PT gross leak into the unrelated
-    // SAFEE/consultant row's lookup, inflating that row's "effective" amount to match the
-    // salary instead of the actual consultant fee. ptEmployerByEmpMonth (pension) stays
-    // source-agnostic on purpose — see _pensionAccounted below.
-    const ptGrossByEmpMonth    = {};
-    const ptEmployerByEmpMonth = {};
+    // (no aggregation). We sum abs(Employer Amount) per employee per month, split by
+    // source: KIFIYA employees get pension only from stdPT (report 50230), SAFEE
+    // employees only from progPT (report 50231). Kept source-scoped so an employee
+    // paid from more than one source in the same month (e.g. a Permanent staffer who
+    // is ALSO an Individual Consultant, like KFT0028) doesn't have their KIFIYA
+    // salary's PT amount leak into their SAFEE/consultant row.
+    const ptKifiyaEmployerByEmpMonth = {}; // KIFIYA-only employer amounts (for pension dimension maps)
+    const ptSafeeEmployerByEmpMonth  = {}; // SAFEE-only employer amounts (for pension dimension maps)
+    // AuxiliaryIndex2 'E001' is the Basic Salary wage-type component (verified against live
+    // data: the D002 pension component's employerAmount is exactly 11% of the same
+    // employee/month's E001 amount, every time — never 11% of Total Earning, which includes
+    // allowances E001 doesn't). Captured per source|empNo|month so that when an employee/month
+    // has PT rows but BC simply never posted a D002 pension component for them (does happen —
+    // ~3% of KIFIYA rows), the fallback below can still use 11% of their real PT-reported Basic
+    // Salary instead of falling all the way back to 11% of Total Earning.
+    const ptKifiyaBasicByEmpMonth = {};
+    const ptSafeeBasicByEmpMonth  = {};
     [...stdPT.map(r => ({ ...r, _ptSource: 'KIFIYA' })), ...progPT.map(r => ({ ...r, _ptSource: 'SAFEE' }))].forEach(r => {
       if (!r.payrollPeriod || !r.employeeNo) return;
       const d = new Date(r.payrollPeriod);
       if (isNaN(d.getTime())) return;
-      const mthLbl    = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-      const key       = `${r.employeeNo}|${mthLbl}`;
-      const srcKey    = `${r._ptSource}|${key}`;
-      const amt    = Number(r.amount || 0);
+      const mthLbl = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const key    = `${r.employeeNo}|${mthLbl}`;
       const empAmt = Math.abs(Number(r.employerAmount || 0));
-      if (amt > 0) ptGrossByEmpMonth[srcKey] = (ptGrossByEmpMonth[srcKey] || 0) + amt;
-      if (empAmt > 0) ptEmployerByEmpMonth[key] = (ptEmployerByEmpMonth[key] || 0) + empAmt;
+      if (empAmt > 0) {
+        if (r._ptSource === 'KIFIYA') ptKifiyaEmployerByEmpMonth[key] = (ptKifiyaEmployerByEmpMonth[key] || 0) + empAmt;
+        else                          ptSafeeEmployerByEmpMonth[key]  = (ptSafeeEmployerByEmpMonth[key]  || 0) + empAmt;
+      }
+      if (r.AuxiliaryIndex2 === 'E001') {
+        const basicAmt = Math.abs(Number(r.amount || 0));
+        if (r._ptSource === 'KIFIYA') ptKifiyaBasicByEmpMonth[key] = (ptKifiyaBasicByEmpMonth[key] || 0) + basicAmt;
+        else                          ptSafeeBasicByEmpMonth[key]  = (ptSafeeBasicByEmpMonth[key]  || 0) + basicAmt;
+      }
     });
     const ptDataAvailable = (stdPT.length + progPT.length) > 0;
     if (ptDataAvailable) {
@@ -1473,49 +1506,70 @@ async function buildSnapshot(targetDate) {
       console.log('  Period Transactions: no rows — publish KFT_Period_Trans_Verify and KFT_Prog_Period_Trans_Verify as BC web services');
     }
 
-    // Pension aggregations by dimension — built from raw pension arrays so source attribution
-    // (KIFIYA vs SAFEE) is preserved without relying on the merged allPay loop.
+    // Employer-cost aggregations by dimension.
+    // When Period Transactions are available we use the actual employer amounts from BC
+    // (pension on basic salary + gratuity + any other employer-borne items) — this is more
+    // accurate than applying a flat 11% to Total Earning which includes allowances.
+    // When PT data is absent we fall back to 11% × Total Earning as an approximation.
     const pensionVCMap      = {};
     const pensionSrcMap     = {};
     const pensionEntSrcMap  = {};  // "vc|src" → amount
     const pensionDeptMap    = {};  // parentBU → { kifiya, safee }
     const pensionMthMap     = {};  // monthLabel → amount
-    const pensionStdMthMap  = {};  // standard (KIFIYA) pension by month
-    const pensionProgMthMap = {};  // programme (SAFEE) pension by month
+    const pensionStdMthMap  = {};  // standard (KIFIYA) employer cost by month
+    const pensionProgMthMap = {};  // programme (SAFEE) employer cost by month
 
-    stdPension.forEach(r => {
-      if (!r.payrollPeriod || !r.employerPension) return;
-      const amt  = Math.abs(r.employerPension);
-      const vc   = r.virtualCompany || 'Unknown';
-      const d    = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const mth  = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-      const dept = sectionToDept[r.businessUnitDept || 'Unknown'] || r.businessUnitDept || 'Unknown';
-      pensionVCMap[vc]                 = (pensionVCMap[vc] || 0) + amt;
-      pensionSrcMap['KIFIYA']          = (pensionSrcMap['KIFIYA'] || 0) + amt;
-      pensionEntSrcMap[`${vc}|KIFIYA`] = (pensionEntSrcMap[`${vc}|KIFIYA`] || 0) + amt;
-      if (!pensionDeptMap[dept]) pensionDeptMap[dept] = { kifiya: 0, safee: 0 };
-      pensionDeptMap[dept].kifiya += amt;
-      pensionMthMap[mth]    = (pensionMthMap[mth]    || 0) + amt;
-      pensionStdMthMap[mth] = (pensionStdMthMap[mth] || 0) + amt;
+    // Quick empNo → {vc, dept} from headcount (authoritative).
+    // Full empNoToHC is built later; this copy is only for the pension dimension maps here.
+    const _hcVCDept = {};
+    headcountRows.forEach(r => {
+      const no = r.AuxiliaryIndex1;
+      if (no && !_hcVCDept[no]) _hcVCDept[no] = {
+        vc:   r.virtualCompany   || 'Unknown',
+        dept: sectionToDept[r.businessUnitDept || 'Unknown'] || r.businessUnitDept || 'Unknown'
+      };
     });
 
-    progPension.forEach(r => {
-      if (!r.payrollPeriod || !r.employerPension) return;
-      const amt  = Math.abs(r.employerPension);
-      const vc   = r.virtualCompany || 'Unknown';
-      const d    = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const mth  = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-      const dept = sectionToDept[r.businessUnitDept || 'Unknown'] || r.businessUnitDept || 'Unknown';
-      pensionVCMap[vc]                = (pensionVCMap[vc] || 0) + amt;
-      pensionSrcMap['SAFEE']          = (pensionSrcMap['SAFEE'] || 0) + amt;
-      pensionEntSrcMap[`${vc}|SAFEE`] = (pensionEntSrcMap[`${vc}|SAFEE`] || 0) + amt;
+    const _addPensionDim = (empNo, mth, amt, src, fallbackVC, fallbackBU) => {
+      const hc   = _hcVCDept[empNo] || {};
+      const vc   = hc.vc   || fallbackVC || 'Unknown';
+      const dept = hc.dept || sectionToDept[fallbackBU || 'Unknown'] || fallbackBU || 'Unknown';
+      pensionVCMap[vc]                  = (pensionVCMap[vc] || 0) + amt;
+      pensionSrcMap[src]                = (pensionSrcMap[src] || 0) + amt;
+      pensionEntSrcMap[`${vc}|${src}`]  = (pensionEntSrcMap[`${vc}|${src}`] || 0) + amt;
       if (!pensionDeptMap[dept]) pensionDeptMap[dept] = { kifiya: 0, safee: 0 };
-      pensionDeptMap[dept].safee += amt;
-      pensionMthMap[mth]     = (pensionMthMap[mth]     || 0) + amt;
-      pensionProgMthMap[mth] = (pensionProgMthMap[mth] || 0) + amt;
-    });
+      if (src === 'KIFIYA') { pensionDeptMap[dept].kifiya += amt; pensionStdMthMap[mth]  = (pensionStdMthMap[mth]  || 0) + amt; }
+      else                  { pensionDeptMap[dept].safee  += amt; pensionProgMthMap[mth] = (pensionProgMthMap[mth] || 0) + amt; }
+      pensionMthMap[mth] = (pensionMthMap[mth] || 0) + amt;
+    };
+
+    if (ptDataAvailable) {
+      // PT-based employer costs: pension (on basic salary), gratuity, and any other employer items
+      Object.entries(ptKifiyaEmployerByEmpMonth).forEach(([key, amt]) => {
+        const i = key.indexOf('|');
+        _addPensionDim(key.slice(0, i), key.slice(i + 1), amt, 'KIFIYA');
+      });
+      Object.entries(ptSafeeEmployerByEmpMonth).forEach(([key, amt]) => {
+        const i = key.indexOf('|');
+        _addPensionDim(key.slice(0, i), key.slice(i + 1), amt, 'SAFEE');
+      });
+    } else {
+      // Fallback: approximate employer pension as 11% of Total Earning
+      stdPay.forEach(r => {
+        if (!r.payrollPeriod || !r.totalEarning) return;
+        const d = new Date(r.payrollPeriod);
+        if (isNaN(d.getTime())) return;
+        _addPensionDim(r.employeeNo, d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+          Math.abs(Number(r.totalEarning)) * 0.11, 'KIFIYA', r.virtualCompany, r.businessUnitDept);
+      });
+      progPay.forEach(r => {
+        if (!r.payrollPeriod || !r.totalEarning) return;
+        const d = new Date(r.payrollPeriod);
+        if (isNaN(d.getTime())) return;
+        _addPensionDim(r.employeeNo, d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+          Math.abs(Number(r.totalEarning)) * 0.11, 'SAFEE', r.virtualCompany, r.businessUnitDept);
+      });
+    }
 
     // Build headcount name → employeeType and name → jobTitle maps
     // Both use a shortKey (first + last) to handle 3-part Ethiopian names where
@@ -1667,7 +1721,12 @@ async function buildSnapshot(targetDate) {
       if (!typeMap[key]) typeMap[key] = { key, label, standard: 0, programme: 0, consultant: 0 };
       const amt = num(r.totalEarning);
       mthMap[key].total += amt;
-      if ((r.employeeType || '').trim() === 'Individual Consultant') {
+      // Use empNoToType as fallback — some BC rows have blank employeeType even when the
+      // Employee table has it set (e.g. stdPay rows for employees whose type is 'Individual
+      // Consultant' in the employee table). Without the fallback, reclassified KIFIYA IC rows
+      // (payrollSource='SAFEE' but r.employeeType='') land in programme instead of consultant.
+      const effectiveType = (r.employeeType || '').trim() || (empNoToType[r.employeeNo] || '');
+      if (effectiveType === 'Individual Consultant') {
         typeMap[key].consultant += amt;
       } else if ((r.payrollSource || '') === 'KIFIYA') {
         typeMap[key].standard   += amt;
@@ -1675,7 +1734,6 @@ async function buildSnapshot(targetDate) {
         typeMap[key].programme  += amt;
       }
     });
-
     // Inject employer pension into all snapshot-level cost aggregations
     Object.entries(pensionVCMap).forEach(([vc, amt]) => {
       vcMap[vc] = (vcMap[vc] || 0) + amt;
@@ -1701,9 +1759,22 @@ async function buildSnapshot(targetDate) {
     Object.values(mthMap).forEach(m => {
       m.total += pensionMthMap[m.label] || 0;
     });
-    Object.values(typeMap).forEach(m => {
-      m.standard  += pensionStdMthMap[m.label]  || 0;
-      m.programme += pensionProgMthMap[m.label] || 0;
+    // Pension is kept out of typeMap so monthlyByType totals are ERP-matching (raw Total Earning).
+    // Pension is still reflected in mthMap.total (full employer cost) and in the pension dimension maps.
+
+    // Raw per-source monthly totals — sums allPay.totalEarning grouped by origin payroll table.
+    // progPay rows are tagged _isProgPay to distinguish them from consPay (both payrollSource='SAFEE').
+    // This matches BC ERP page totals: all employees in the source table, no PT adjustment, no pension.
+    const rawMthBySource = {};
+    allPay.forEach(r => {
+      if (!r.payrollPeriod) return;
+      const d = new Date(r.payrollPeriod);
+      if (isNaN(d.getTime())) return;
+      const k = d.getFullYear() * 100 + (d.getMonth() + 1);
+      if (!rawMthBySource[k]) rawMthBySource[k] = { standard: 0, programme: 0 };
+      if (r.payrollSource === 'KIFIYA') rawMthBySource[k].standard  += num(r.totalEarning);
+      else if (r._isProgPay)            rawMthBySource[k].programme += num(r.totalEarning);
+      // consPay rows omitted — consultant amounts come from typeMap
     });
 
     // byEntitySource computed after pension injection so totals are pension-inclusive
@@ -1907,10 +1978,10 @@ async function buildSnapshot(targetDate) {
         .map(({ label, total }) => ({ label, total: Math.round(total) })),
       monthlyByType: Object.values(typeMap)
         .sort((a, b) => a.key - b.key)
-        .map(({ label, standard, programme, consultant }) => ({
+        .map(({ key, label, consultant }) => ({
           label,
-          standard:   Math.round(standard),
-          programme:  Math.round(programme),
+          standard:   Math.round(rawMthBySource[key]?.standard  || 0),
+          programme:  Math.round(rawMthBySource[key]?.programme || 0),
           consultant: Math.round(consultant)
         })),
       drillDown,
@@ -1991,26 +2062,36 @@ async function buildSnapshot(targetDate) {
       };
       const e          = empPayMap[key];
       const ptKey      = `${empKey}|${mthLbl}`;
-      // If Period Transactions data is available, use the gross from PT when it
-      // exceeds Lines.Total Earning — this captures pay components that exist in
-      // Period Transactions but are not reflected in the Lines summary fields.
-      // Keyed by source (see ptGrossByEmpMonth build) so a KIFIYA salary's PT gross
-      // never leaks into a same-employee SAFEE/consultant row for the same month.
-      const ptGross    = ptDataAvailable ? (ptGrossByEmpMonth[`${src}|${ptKey}`] || 0) : 0;
-      const effective  = ptGross > earning ? ptGross : earning;
-      e.monthTotals[mthLbl] = (e.monthTotals[mthLbl] || 0) + effective;
-      e.total += effective;
-      if (!_pensionAccounted.has(ptKey)) {
-        _pensionAccounted.add(ptKey);
-        // Prefer status-filtered PT employer amounts (covers pension + all other employer costs).
-        // Fall back to the unfiltered pension queries if PT data not yet published.
+      // Source-scoped pension key so KIFIYA and SAFEE entries for the same employee
+      // are accounted independently (prevents SAFEE PT amounts leaking into a KIFIYA
+      // employee's pension, which caused the dashboard to exceed the report by ~20 778).
+      const pensionAcctKey = `${src}|${ptKey}`;
+      // Use totalEarning from payroll lines as the authoritative earnings figure —
+      // matches what the ERP queries and payroll reports show. PT gross is not used
+      // to inflate this because doing so causes the dashboard to exceed the report total.
+      e.monthTotals[mthLbl] = (e.monthTotals[mthLbl] || 0) + earning;
+      e.total += earning;
+      if (!_pensionAccounted.has(pensionAcctKey)) {
+        _pensionAccounted.add(pensionAcctKey);
+        // Use source-specific PT employer amounts so KIFIYA employees get pension only
+        // from Period Transactions (matching report 50230) and SAFEE employees only from
+        // Prog-Period Transactions (matching report 50231). BC occasionally posts PT rows
+        // for an employee/month with no D002 pension component at all (~3% of KIFIYA rows) —
+        // when that happens, fall back to 11% of that same employee/month's PT-reported
+        // Basic Salary (E001) rather than jumping straight to Total Earning, since pension
+        // is basic-salary-based, not total-earning-based. Only when PT has no data
+        // whatsoever for the key (BC web services not yet published, or a genuine gap) does
+        // this fall back to 11% of Total Earning as a last resort.
+        const srcPtMap    = src === 'KIFIYA' ? ptKifiyaEmployerByEmpMonth : ptSafeeEmployerByEmpMonth;
+        const srcBasicMap = src === 'KIFIYA' ? ptKifiyaBasicByEmpMonth    : ptSafeeBasicByEmpMonth;
         const pensionAmt = ptDataAvailable
-          ? (ptEmployerByEmpMonth[ptKey] || 0)
+          ? (srcPtMap[ptKey] || (srcBasicMap[ptKey] ? srcBasicMap[ptKey] * 0.11 : 0) || pensionByEmpMonth[ptKey] || 0)
           : (pensionByEmpMonth[ptKey] || 0);
         e.pensionMonthTotals[mthLbl] = pensionAmt;
         e.pensionTotal += pensionAmt;
       }
     });
+
     const employeePayroll = Object.values(empPayMap).map(e => ({
       ...e,
       total:             Math.round(e.total),
