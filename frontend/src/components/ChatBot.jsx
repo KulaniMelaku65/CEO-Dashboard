@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
-import { ai } from '../lib/api.js'
+import { ai, departmentOverrides } from '../lib/api.js'
+import { renderMarkdown } from '../lib/markdown.jsx'
 
 // Which top-level snapshot keys are relevant per page — without this, the context
 // was always built by JSON.stringify-ing the whole snapshot from the top and slicing
@@ -20,6 +21,7 @@ const PAGE_DATA_KEYS = {
   'employee-cost-detail':     ['employeeCost'],
   'employee-cost-variance':   ['employeeCost'],
   'hr-page-review':           ['hr', 'hrReview'],
+  'department-overrides':     ['hr', 'hrReview'],
   'reports':                  ['reports']
 }
 
@@ -78,9 +80,20 @@ export default function ChatBot({ data, pageId, pageLabel }) {
     setMessages(next)
     setLoading(true)
     try {
+      // Organization Mapping's own override records (who was moved, from/to, by whom)
+      // live in a separate DB table, not the main snapshot — fetch them here so the
+      // assistant can actually answer "who was moved to X" style questions on that page.
+      let overridesBlock = ''
+      if (pageId === 'department-overrides') {
+        try {
+          const or = await departmentOverrides.list()
+          const list = or.ok ? await or.json() : []
+          overridesBlock = `\nActive dashboard-only department overrides (not reflected in Business Central itself): ${JSON.stringify(list).slice(0, 4000)}`
+        } catch { /* best-effort — omit if unavailable */ }
+      }
       const system = `You are an executive dashboard assistant for Kifiya Financial Technology. Be concise.
 The user is currently viewing the "${pageLabel || 'dashboard'}" page — prioritize that page's data when answering.
-Current data snapshot: ${buildContext(data, pageId)}`
+Current data snapshot: ${buildContext(data, pageId)}${overridesBlock}`
       const r = await ai.chat([{ role: 'system', content: system }, ...next])
       const j = await r.json()
       const reply = j.choices?.[0]?.message?.content || j.error || 'No response.'
@@ -109,7 +122,7 @@ Current data snapshot: ${buildContext(data, pageId)}`
       {open && (
         <div
           className="fixed bottom-32 right-5 z-50 bg-white rounded-2xl shadow-2xl border border-border flex flex-col overflow-hidden"
-          style={{ width: 320, height: 440 }}
+          style={{ width: 400, height: 520, maxWidth: 'calc(100vw - 40px)', maxHeight: 'calc(100vh - 160px)' }}
         >
           <div className="flex items-center gap-3 px-4 py-3.5 border-b border-border flex-shrink-0" style={{ background: '#02404F' }}>
             <div className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0" style={{ background: '#EB7D23' }}>
@@ -127,19 +140,19 @@ Current data snapshot: ${buildContext(data, pageId)}`
             {messages.map((m, i) => (
               <div key={i} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                 <div
-                  className="max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed font-medium"
+                  className={`${m.role === 'assistant' ? 'max-w-[95%]' : 'max-w-[85%]'} rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed font-medium`}
                   style={m.role === 'user'
                     ? { background: '#02404F', color: 'white', borderBottomRightRadius: 4 }
-                    : { background: '#F4F6FA', color: '#02404F', borderBottomLeftRadius: 4 }
+                    : { background: '#0F3D46', color: '#FFFFFF', borderBottomLeftRadius: 4 }
                   }
                 >
-                  {m.content}
+                  {m.role === 'assistant' ? renderMarkdown(m.content) : m.content}
                 </div>
               </div>
             ))}
             {loading && (
               <div className="flex justify-start">
-                <div className="rounded-2xl px-4 py-2.5 text-xs text-muted font-medium" style={{ background: '#F4F6FA', borderBottomLeftRadius: 4 }}>
+                <div className="rounded-2xl px-4 py-2.5 text-xs font-medium" style={{ background: '#0F3D46', color: 'rgba(255,255,255,0.6)', borderBottomLeftRadius: 4 }}>
                   Thinking…
                 </div>
               </div>
