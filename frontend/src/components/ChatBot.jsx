@@ -11,6 +11,7 @@ import { renderMarkdown } from '../lib/markdown.jsx'
 const PAGE_DATA_KEYS = {
   'overview':                 ['budgetOverview', 'budgetActual', 'cashflow', 'hr', 'lending', 'loanOps'],
   'financial':                ['reports', 'budgetActual', 'budgetOverview', 'corporateBudget', 'financialSS', 'dimensionNames'],
+  'financial-2':              ['reports', 'budgetActualIfrs18', 'budgetOverview', 'corporateBudget', 'financialSS', 'dimensionNames'],
   'budget':                   ['corporateBudget', 'budgetOverview'],
   'collections':              ['budgetOverview', 'financialSS', 'loanOps'],
   'balance-sheet':            ['balanceSheet'],
@@ -56,7 +57,88 @@ function stripHeavy(val) {
   return val
 }
 
+// The procurement block carries raw PO/spend rows for the pages' own client-side filtering
+// (~600 KB) — far too large for chat context, and unnecessary for headline questions. This
+// boils it down to the aggregates a person would actually ask about, plus the data-quality
+// caveats (all POs open, DOA limits unset, ETB-only totals) so answers don't overstate.
+function summarizeProcurement(p) {
+  if (!p) return null
+  const sum = (rows, f) => Math.round(rows.reduce((s, r) => s + (f(r) || 0), 0))
+  const group = (rows, keyFn, valFn, n = 10) => {
+    const m = new Map()
+    rows.forEach(r => { const k = keyFn(r); const g = m.get(k) || { name: k, count: 0, total: 0 }; g.count++; g.total += valFn(r) || 0; m.set(k, g) })
+    return [...m.values()].sort((a, b) => b.total - a.total).slice(0, n).map(g => ({ ...g, total: Math.round(g.total) }))
+  }
+  const etb = p.po.rows.filter(r => r.cur === 'ETB')
+  const foreign = p.po.rows.filter(r => r.cur !== 'ETB')
+  const spend = p.spend.rows
+  const caveats = []
+  if (foreign.length) caveats.push('ETB totals exclude foreign-currency POs (no FX rate available); those are listed separately in their own currency.')
+  if (p.variance.totals.linesWithReceipt === 0 && p.variance.totals.linesWithInvoice === 0) caveats.push('Nothing is received or invoiced against any PO in Business Central, so every PO counts as open.')
+  if (!etb.some(r => r.unl || r.lim > 0)) caveats.push('No approver has a purchase approval limit set in Business Central, so DOA "breaches" are a setup gap, not confirmed breaches.')
+  if (p.offContract?.onContractLines === 0) caveats.push('No PO line references a blanket order (contract), so 100% of spend counts as outside contract — a coverage gap in the data as much as a buying-behaviour finding.')
+  if (p.vendorDelivery?.count) caveats.push('Vendor on-time delivery compares the receipt posting date with the expected receipt date only (promised/requested dates are blank); many receipts are booked at purchase time, so the overall on-time rate is optimistic — the late receipts are the reliable signal. No quality/returns data exists.')
+  caveats.push('Purchase requisitions are Business Central purchase quotes; no PO feed carries a requisition reference, so PR-to-PO conversion cannot be calculated.')
+  Object.values(p.endpoints).forEach(e => {
+    if (!e.ok) caveats.push(`${e.name} is unavailable: ${e.error}`)
+    else if (e.rows === 0) caveats.push(`${e.name} is connected but returns 0 rows.`)
+  })
+  return {
+    caveats,
+    endpoints: p.endpoints,
+    purchaseOrders: {
+      countETB: etb.length,
+      valueETB: sum(etb, r => r.amt),
+      valueInclVatETB: sum(etb, r => r.vat),
+      byStatus: group(etb, r => r.st, r => r.amt),
+      topVendors: group(etb, r => r.v || r.vn, r => r.amt),
+      pendingApproval: group(etb.filter(r => r.st === 'Pending Approval'), r => r.ap, r => r.amt),
+      foreignCurrency: group(foreign, r => r.cur, r => r.amt),
+    },
+    variance: p.variance.totals,
+    commitments: { totals: p.commitments.totals, byBudget: p.commitments.byBudget, byMonth: p.commitments.byMonth },
+    spend: {
+      totalETB: sum(spend, r => r.amt),
+      byMonth: group(spend, r => r.d.slice(0, 7), r => r.amt, 24),
+      byCategory: group(spend, r => r.t, r => r.amt),
+      topVendors: group(spend, r => r.v?.trim() || r.vn, r => r.amt),
+    },
+    requisitions: {
+      count: p.requisitions.count,
+      valueETB: sum(p.requisitions.rows.filter(r => r.cur === 'ETB'), r => r.amt),
+      byStatus: group(p.requisitions.rows, r => r.st, r => (r.cur === 'ETB' ? r.amt : 0)),
+      withNoAmount: p.requisitions.rows.filter(r => !r.amt).length,
+      byRequester: group(p.requisitions.rows, r => r.u, r => (r.cur === 'ETB' ? r.amt : 0), 10),
+      largest: [...p.requisitions.rows].filter(r => r.cur === 'ETB').sort((a, b) => b.amt - a.amt).slice(0, 5).map(r => ({ no: r.no, payee: r.v, status: r.st, amount: r.amt })),
+      pendingApproval: { count: p.pendingPr.count, valueETB: sum(p.pendingPr.rows.filter(r => r.cur === 'ETB'), r => r.amt), byRequester: group(p.pendingPr.rows, r => r.u, () => 0, 10) },
+    },
+    vendorDelivery: p.vendorDelivery && (() => {
+      const day = d => Math.round(new Date(d + 'T12:00:00').getTime() / 86400000)
+      const rs = p.vendorDelivery.rows.filter(r => r.pd && r.exp).map(r => ({ ...r, late: day(r.pd) - day(r.exp) }))
+      const late = rs.filter(r => r.late > 0)
+      return {
+        receipts: rs.length,
+        postedOnOrBeforeExpectedPct: rs.length ? Math.round(((rs.length - late.length) / rs.length) * 1000) / 10 : null,
+        lateReceipts: late.length,
+        avgDaysLate: late.length ? Math.round((late.reduce((s, r) => s + r.late, 0) / late.length) * 10) / 10 : null,
+        receiptsPostedBeforeOrderDate: rs.filter(r => r.od && day(r.pd) < day(r.od)).length,
+        promisedDatesFilled: p.vendorDelivery.withPromisedDate,
+        vendorsWithMostLateReceipts: group(late, r => r.v || r.vn, () => 1, 8).map(g => ({ vendor: g.name, lateReceipts: g.count })),
+      }
+    })(),
+    outsideContract: p.offContract && {
+      totals: p.offContract.totals, onContractLines: p.offContract.onContractLines, vendors: p.offContract.vendors,
+      topVendors: p.offContract.byVendor.slice(0, 10).map(({ v, vn, pos, value }) => ({ vendor: v, vendorNo: vn, pos, value })),
+    },
+    budgets: p.budget.budgets.map(({ byDim, monthly, ...b }) => b),
+    approvers: group(etb, r => r.ap, r => r.amt, 15),
+  }
+}
+
 function buildContext(data, pageId) {
+  if (pageId?.startsWith('procurement')) {
+    return JSON.stringify({ asOf: data?.asOf, procurement: summarizeProcurement(data?.procurement) }).slice(0, 20000)
+  }
   const keys = PAGE_DATA_KEYS[pageId] || Object.keys(data || {})
   const relevant = { asOf: data?.asOf }
   keys.forEach(k => { if (data?.[k] !== undefined) relevant[k] = stripHeavy(data[k]) })

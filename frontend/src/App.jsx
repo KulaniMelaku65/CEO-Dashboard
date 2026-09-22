@@ -10,6 +10,7 @@ import SlideProgress from './components/SlideProgress.jsx'
 import ChatBot from './components/ChatBot.jsx'
 import Overview from './pages/Overview.jsx'
 import Financial from './pages/Financial.jsx'
+import Financial2 from './pages/Financial2.jsx'
 import BudgetAnalysis from './pages/BudgetAnalysis.jsx'
 import LoanOps from './pages/LoanOps.jsx'
 import Collections from './pages/Collections.jsx'
@@ -25,6 +26,10 @@ import BalanceSheet from './pages/BalanceSheet.jsx'
 import CashFlow from './pages/CashFlow.jsx'
 import Tax from './pages/Tax.jsx'
 import Aging from './pages/Aging.jsx'
+import Procurement from './pages/Procurement.jsx'
+import { PROCUREMENT_PAGE_COMPONENTS } from './pages/procurement/index.jsx'
+import KpiOverview from './pages/KpiOverview.jsx'
+import { KPI_PAGE_COMPONENTS } from './pages/kpi/index.jsx'
 import AdminUsers from './pages/AdminUsers.jsx'
 
 // PAGE_REGISTRY (lib/pages.js) holds every page's id/label/parentId — this just pairs
@@ -32,11 +37,13 @@ import AdminUsers from './pages/AdminUsers.jsx'
 // list here) so the Admin page's per-user toggles can import the metadata alone without
 // pulling in every page component (and without a circular import back into this file).
 const PAGE_COMPONENTS = {
-  overview: Overview, financial: Financial, budget: BudgetAnalysis, collections: Collections,
+  overview: Overview, financial: Financial, 'financial-2': Financial2, budget: BudgetAnalysis, collections: Collections,
   'balance-sheet': BalanceSheet, cashflow: CashFlow, tax: Tax, aging: Aging, lending: LoanOps, risk: Risk,
   hr: HR, 'hr-summary': PeopleHRSummary, 'employee-cost': EmployeeCost,
   'employee-cost-detail': EmployeeCostDetail, 'employee-cost-variance': EmployeeCostVariance,
   'hr-page-review': HRPageReview, 'department-overrides': DepartmentOverrides,
+  procurement: Procurement, ...PROCUREMENT_PAGE_COMPONENTS,
+  'kpi-dashboard': KpiOverview, ...KPI_PAGE_COMPONENTS,
 }
 
 export const ALL_SLIDES = PAGE_REGISTRY.map(p => ({ ...p, Page: PAGE_COMPONENTS[p.id] }))
@@ -212,7 +219,16 @@ export default function App() {
                   }`}
                 >
                   <div className="p-4 md:p-6 pb-10">
-                    <Page data={data} onDataRefresh={() => loadData(histDate || undefined)} currentUserId={user.id} />
+                    <Page
+                      data={data}
+                      onDataRefresh={() => loadData(histDate || undefined)}
+                      currentUserId={user.id}
+                      currentUser={user}
+                      onNavigate={(pageId) => {
+                        const idx = slides.findIndex(s => s.id === pageId)
+                        if (idx >= 0) goToSlide(idx)
+                      }}
+                    />
                   </div>
                 </div>
               ))}
