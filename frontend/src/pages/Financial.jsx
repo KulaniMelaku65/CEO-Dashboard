@@ -218,11 +218,15 @@ function ComparePicker({ mode, mData, current, value, onChange }) {
 }
 
 const LINE_COLORS = {
-  Revenue:        '#02404F',
-  'Cost of Sales':'#E5544B',
-  Expenses:       '#EB7D23',
-  'Gross Profit': '#1FB6A6',
-  EBITDA:         '#2EBD85',
+  Revenue:          '#02404F',
+  'Cost of Sales':  '#E5544B',
+  'Gross Profit':   '#1FB6A6',
+  'Gross Margin %': '#1FB6A6',
+  OPEX:             '#8E5FD9',
+  Expenses:         '#EB7D23',
+  'Financial Costs':'#C9556B',
+  EBITDA:           '#2EBD85',
+  'EBITDA Margin %':'#2EBD85',
 }
 
 // Hidden for now — not currently wanted on this page. Underlying data/logic is left
@@ -242,7 +246,7 @@ const NAVY = '#02404F'
 // over an inline light-gray background the theme repaint can't reach).
 const ROW_BG = { even: '#0A3A46', odd: '#0E434D' }
 
-// One Budget/Actual/Variance/% table, reused for every drilldown section — "Expenses"
+// One Budget/Actual/Variance/% table, reused for every drilldown section — "OPEX"
 // shows three of these stacked (by Business Unit, HR salaries by department, OPEX by
 // category) since that one KPI covers three genuinely different breakdowns, while
 // Revenue/Cost of Sales/Gross Profit only ever need one. `priorRows`/`priorLabel` add a
@@ -387,7 +391,7 @@ function FinKpi({ line, selected, onClick, priorActual, priorLabel }) {
         </div>
 
         <p className="text-xl font-extrabold text-navy leading-none mb-3">
-          ETB&nbsp;{fmtETB(line.actual)}
+          {line.isPercent ? `${line.actual}%` : <>ETB&nbsp;{fmtETB(line.actual)}</>}
         </p>
 
         <div className="h-1.5 rounded-full overflow-hidden mb-1.5" style={{ background: '#F4F6FA' }}>
@@ -398,7 +402,7 @@ function FinKpi({ line, selected, onClick, priorActual, priorLabel }) {
         </div>
 
         <p className="text-[10px] font-semibold" style={{ color }}>
-          {diff >= 0 ? '▲' : '▼'} ETB {fmtETB(Math.abs(diff))} vs budget
+          {diff >= 0 ? '▲' : '▼'} {line.isPercent ? `${Math.abs(diff).toFixed(1)}pp` : `ETB ${fmtETB(Math.abs(diff))}`} vs budget
         </p>
         {priorGrowth != null && (
           <p className="text-[10px] font-semibold mt-0.5" style={{ color: priorGood ? '#2EBD85' : '#E5544B' }}>
@@ -495,14 +499,20 @@ export default function Financial({ data }) {
     const cos = sumDim(dimActual, months, vcs, bus, 'cos'), cosB  = sumDim(dimBudget, months, vcs, bus, 'cos')
     const sal = sumDim(dimActual, months, vcs, bus, 'sal'), salB  = sumDim(dimBudget, months, vcs, bus, 'sal')
     const opex = sumDim(dimActual, months, vcs, bus, 'opex'), opexB = sumDim(dimBudget, months, vcs, bus, 'opex')
+    const fin = sumDim(dimActual, months, vcs, bus, 'fin'), finB = sumDim(dimBudget, months, vcs, bus, 'fin')
     const gp = rev - cos, exp = sal + opex, eb = gp - exp
     const gpB = revB - cosB, expB = salB + opexB, ebB = gpB - expB
+    const round1 = n => Math.round(n * 10) / 10
     return [
-      { name: 'Revenue',       actual: rev, budget: revB, higherIsBetter: true  },
-      { name: 'Cost of Sales', actual: cos, budget: cosB, higherIsBetter: false },
-      { name: 'Gross Profit',  actual: gp,  budget: gpB,  higherIsBetter: true  },
-      { name: 'Expenses',      actual: exp, budget: expB, higherIsBetter: false },
-      { name: 'EBITDA',        actual: eb,  budget: ebB,  higherIsBetter: true  },
+      { name: 'Revenue',         actual: rev, budget: revB, higherIsBetter: true  },
+      { name: 'Cost of Sales',   actual: cos, budget: cosB, higherIsBetter: false },
+      { name: 'Gross Profit',    actual: gp,  budget: gpB,  higherIsBetter: true  },
+      { name: 'Gross Margin %',  actual: rev ? round1(gp / rev * 100) : 0, budget: revB ? round1(gpB / revB * 100) : 0, higherIsBetter: true, isPercent: true },
+      { name: 'OPEX',            actual: sal, budget: salB, higherIsBetter: false },
+      { name: 'Expenses',        actual: exp, budget: expB, higherIsBetter: false },
+      { name: 'Financial Costs', actual: fin, budget: finB, higherIsBetter: false },
+      { name: 'EBITDA',          actual: eb,  budget: ebB,  higherIsBetter: true  },
+      { name: 'EBITDA Margin %', actual: rev ? round1(eb / rev * 100) : 0, budget: revB ? round1(ebB / revB * 100) : 0, higherIsBetter: true, isPercent: true },
     ]
   }
 
@@ -595,14 +605,28 @@ export default function Financial({ data }) {
         .filter(r => r.actual !== 0 || r.budget !== 0)
         .sort((a, b) => Math.abs(b.actual) - Math.abs(a.actual))
 
+      const salActualMap = sumGroupedDimMap(dimActual.filter(r => r.metric === 'sal'), months, selVCs, selBUs, 'bu')
+      const salBudgetMap = sumGroupedDimMap(dimBudget.filter(r => r.metric === 'sal'), months, selVCs, selBUs, 'bu')
+      const salRows = mergeActualBudgetMaps(salActualMap, salBudgetMap)
+        .filter(r => r.actual !== 0 || r.budget !== 0)
+        .sort((a, b) => Math.abs(b.actual) - Math.abs(a.actual))
+
+      const finActualMap = sumGroupedDimMap(dimActual.filter(r => r.metric === 'fin'), months, selVCs, selBUs, 'bu')
+      const finBudgetMap = sumGroupedDimMap(dimBudget.filter(r => r.metric === 'fin'), months, selVCs, selBUs, 'bu')
+      const finRows = mergeActualBudgetMaps(finActualMap, finBudgetMap)
+        .filter(r => r.actual !== 0 || r.budget !== 0)
+        .sort((a, b) => Math.abs(b.actual) - Math.abs(a.actual))
+
       const revTotal = [...revActualMap.values()].reduce((s, v) => s + v, 0)
       const revBudgetTotal = [...revBudgetMap.values()].reduce((s, v) => s + v, 0)
       const cosTotal = [...cosActualMap.values()].reduce((s, v) => s + v, 0)
       const cosBudgetTotal = [...cosBudgetMap.values()].reduce((s, v) => s + v, 0)
       return {
-        'Revenue':       groupBpass(revRows),
-        'Cost of Sales': cosRows,
-        'Expenses':      expRows,
+        'Revenue':         groupBpass(revRows),
+        'Cost of Sales':   cosRows,
+        'OPEX':            salRows,
+        'Expenses':        expRows,
+        'Financial Costs': finRows,
         'Gross Profit':  [
           { unit: 'Revenue',       actual: revTotal,  budget: revBudgetTotal },
           { unit: 'Cost of Sales', actual: -cosTotal, budget: -cosBudgetTotal }
@@ -614,7 +638,9 @@ export default function Financial({ data }) {
     return {
       'Revenue':             mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['Revenue'] || [])),
       'Cost of Sales':       mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['Cost of Sales'] || [])),
+      'OPEX':                mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['OPEX'] || [])),
       'Expenses':            mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['Expenses'] || [])),
+      'Financial Costs':     mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['Financial Costs'] || [])),
       'Gross Profit':        mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['Gross Profit'] || [])),
       'HR Related Expenses': mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['HR Related Expenses'] || [])),
       'OPEX by Category':    mergeDrilldownRows(months.map(mi => monthlyLineDrilldowns[mi]?.['OPEX by Category'] || []))
@@ -747,6 +773,8 @@ export default function Financial({ data }) {
                 {selLine === 'Gross Profit' ? 'Revenue minus Cost of Sales'
                   : selLine === 'Revenue' ? 'Per M-MGT-RPT account schedule — click BPASS to see it by bank partner'
                   : selLine === 'Expenses' ? 'Per M-MGT-RPT account schedule — Salaries and OPEX split out below, alongside the existing by-department view'
+                  : selLine === 'OPEX' ? 'Per M-MGT-RPT account schedule row “Total-salaries Operating Expenses”, by department'
+                  : selLine === 'Financial Costs' ? 'Per M-MGT-RPT account schedule row “Total Other Financial Costs”, by department'
                   : isScheduleLineView ? 'Per M-MGT-RPT account schedule — click the card again to close'
                   : 'Click the card again to close'}
               </p>
