@@ -1,9 +1,10 @@
-import { useState, useEffect, useMemo, Fragment } from 'react'
+import { useState, useEffect, useMemo, useRef, Fragment } from 'react'
 import PeopleOpsFilterBar from '../components/PeopleOpsFilterBar.jsx'
 import ExportButton from '../components/ExportButton.jsx'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
-import { departmentOverrides } from '../lib/api.js'
+import { departmentOverrides, budgetSourceOverrides as bsOverrideApi } from '../lib/api.js'
 import { buildEmployeeExportRows, buildExportMeta, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
+import { compareByTitleRank } from '../lib/titleRank.js'
 
 const NAVY   = '#02404F'
 const TEAL   = '#1FB6A6'
@@ -21,13 +22,18 @@ const fmtN   = (n) => (n == null || isNaN(n)) ? '—' : Number(n).toLocaleString
 const fmtC   = (n) => (!n && n !== 0) ? '—' : Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const fmtPct = (n) => (n == null || isNaN(n)) ? '—' : Number(n).toFixed(1) + '%'
 
-function KpiBlock({ label, value, sub, accent, small }) {
+function KpiBlock({ label, value, sub, accent, small, onClick }) {
+  const Tag = onClick ? 'button' : 'div'
   return (
-    <div className="flex flex-col justify-between p-4 rounded-xl" style={{ background: accent || NAVY }}>
+    <Tag
+      onClick={onClick}
+      className={`flex flex-col justify-between p-4 rounded-xl text-left w-full ${onClick ? 'cursor-pointer hover:brightness-110 transition-[filter]' : ''}`}
+      style={{ background: accent || NAVY }}
+    >
       <p className="text-[9px] uppercase tracking-widest font-bold text-white/60 leading-tight">{label}</p>
       <p className={`font-extrabold text-white leading-none mt-2 tabular-nums ${small ? 'text-[18px]' : 'text-[22px]'}`}>{value}</p>
       {sub && <p className="text-[10px] text-white/50 mt-1 truncate">{sub}</p>}
-    </div>
+    </Tag>
   )
 }
 
@@ -52,6 +58,26 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
   const [targetSection, setTarget]        = useState('')
   const [busy, setBusy]                   = useState(false)
   const [error, setError]                 = useState('')
+  const [historyOpenNo, setHistoryOpenNo] = useState(null)
+  const [historyByEmp, setHistoryByEmp]   = useState({})
+  const [loadingHistory, setLoadingHistory] = useState(false)
+
+  // Budget Source override — a second, independent override type on the same employee
+  // rows (own table, own audit trail, own "Active Overrides" list below), mirroring the
+  // department override above exactly. See backend/db.js's budget_source_overrides for
+  // why this is a different KIND of override: it relabels payroll rows, not a grouping tag.
+  const [bsOverrides, setBsOverrides]         = useState([])
+  const [loadingBsOv, setLoadingBsOv]         = useState(true)
+  const [editingSourceNo, setEditingSourceNo] = useState(null)
+  const [targetBudgetSource, setTargetBudgetSource] = useState('')
+  const [bsHistoryOpenNo, setBsHistoryOpenNo] = useState(null)
+  const [bsHistoryByEmp, setBsHistoryByEmp]   = useState({})
+  const [loadingBsHistory, setLoadingBsHistory] = useState(false)
+
+  // Scroll target for the "Active Overrides" KPI card — clicking it jumps straight to the
+  // audit-trail panels below instead of making the admin hunt for them by scrolling.
+  const overridesPanelRef = useRef(null)
+  const scrollToOverrides = () => overridesPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 
   const loadOverrides = () => {
     setLoadingOv(true)
@@ -61,13 +87,27 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
       .catch(() => {})
       .finally(() => setLoadingOv(false))
   }
-  useEffect(() => { loadOverrides() }, [])
+  const loadBsOverrides = () => {
+    setLoadingBsOv(true)
+    bsOverrideApi.list()
+      .then(r => r.ok ? r.json() : [])
+      .then(setBsOverrides)
+      .catch(() => {})
+      .finally(() => setLoadingBsOv(false))
+  }
+  useEffect(() => { loadOverrides(); loadBsOverrides() }, [])
 
   const overrideByNo = useMemo(() => {
     const m = {}
     overrides.forEach(o => { m[o.employee_no] = o })
     return m
   }, [overrides])
+
+  const bsOverrideByNo = useMemo(() => {
+    const m = {}
+    bsOverrides.forEach(o => { m[o.employee_no] = o })
+    return m
+  }, [bsOverrides])
 
   // Every assignable section, grouped by parent BU display name.
   const sectionOptions = useMemo(() => {
@@ -247,7 +287,7 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
           headcount: jt.activeEmpSet.size,
           monthly: Math.round(jt.monthly), kifiya: Math.round(jt.kifiya), safee: Math.round(jt.safee),
           employees: [...jt.employees.values()].sort((a, b) => (a.name || '').localeCompare(b.name || ''))
-        })).sort((a, b) => b.monthly - a.monthly || a.jobTitle.localeCompare(b.jobTitle))
+        })).sort(compareByTitleRank(jt => jt.jobTitle, (a, b) => b.monthly - a.monthly || a.jobTitle.localeCompare(b.jobTitle)))
         return {
           sectionCode: sec.sectionCode, sectionName: sec.sectionName, headcount: sec.activeEmpSet.size,
           monthly: Math.round(sec.monthly), kifiya: Math.round(sec.kifiya), safee: Math.round(sec.safee), jobTitles
@@ -301,6 +341,73 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
     } catch (e) { setError(e.message) } finally { setBusy(false) }
   }
 
+  // Full change history for one employee — every set/revert ever recorded, not just the
+  // current override shown above. Fetched once per employee and cached, since the
+  // department_override_audit table is append-only (never changes once loaded here).
+  const toggleHistory = async (employeeNo) => {
+    if (historyOpenNo === employeeNo) { setHistoryOpenNo(null); return }
+    setHistoryOpenNo(employeeNo)
+    if (historyByEmp[employeeNo]) return
+    setLoadingHistory(true)
+    try {
+      const r = await departmentOverrides.history(employeeNo)
+      const rows = r.ok ? await r.json() : []
+      setHistoryByEmp(cur => ({ ...cur, [employeeNo]: rows }))
+    } catch { setHistoryByEmp(cur => ({ ...cur, [employeeNo]: [] })) }
+    finally { setLoadingHistory(false) }
+  }
+
+  // A row's current budget source reads "Both" when the employee has cost under both
+  // books this period (dual-hatted) — there's no single current value to default a
+  // "Change Budget Source" dropdown to in that case, so it starts blank instead.
+  const currentBudgetSource = (emp) =>
+    emp.kifiya > 0 && emp.safee > 0 ? 'Both' : emp.safee > 0 ? 'SAFEE' : 'KIFIYA'
+
+  const startEditSource = (emp) => {
+    const cur = currentBudgetSource(emp)
+    setEditingSourceNo(emp.employeeNo); setTargetBudgetSource(cur === 'Both' ? '' : cur); setError('')
+  }
+  const cancelEditSource = () => { setEditingSourceNo(null); setTargetBudgetSource(''); setError('') }
+
+  const applyChangeSource = async (emp) => {
+    if (!targetBudgetSource) { cancelEditSource(); return }
+    const from = currentBudgetSource(emp)
+    if (targetBudgetSource === from) { cancelEditSource(); return }
+    setBusy(true); setError('')
+    try {
+      const r = await bsOverrideApi.set(emp.employeeNo, emp.name, from, targetBudgetSource)
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Failed to save budget source override.') }
+      cancelEditSource()
+      loadBsOverrides()
+      onDataRefresh?.()
+    } catch (e) { setError(e.message) } finally { setBusy(false) }
+  }
+
+  const revertSource = async (employeeNo) => {
+    setBusy(true); setError('')
+    try {
+      const r = await bsOverrideApi.remove(employeeNo)
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Failed to revert budget source override.') }
+      loadBsOverrides()
+      onDataRefresh?.()
+    } catch (e) { setError(e.message) } finally { setBusy(false) }
+  }
+
+  const toggleBsHistory = async (employeeNo) => {
+    if (bsHistoryOpenNo === employeeNo) { setBsHistoryOpenNo(null); return }
+    setBsHistoryOpenNo(employeeNo)
+    if (bsHistoryByEmp[employeeNo]) return
+    setLoadingBsHistory(true)
+    try {
+      const r = await bsOverrideApi.history(employeeNo)
+      const rows = r.ok ? await r.json() : []
+      setBsHistoryByEmp(cur => ({ ...cur, [employeeNo]: rows }))
+    } catch { setBsHistoryByEmp(cur => ({ ...cur, [employeeNo]: [] })) }
+    finally { setLoadingBsHistory(false) }
+  }
+
+  const BUDGET_SOURCE_LABEL = { KIFIYA: 'Corporate', SAFEE: 'Programme', Both: 'Both' }
+
   return (
     <div className="space-y-6">
       <div className="flex items-start justify-between gap-4">
@@ -324,7 +431,7 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
       {busy && (
         <div className="px-4 py-3 rounded-xl text-xs font-bold flex items-center gap-2 text-navy" style={{ background: 'rgba(31,182,166,0.12)' }}>
           <div className="w-3.5 h-3.5 rounded-full border-2 animate-spin flex-shrink-0" style={{ borderColor: `${TEAL}44`, borderTopColor: TEAL }} />
-          Applying change and resyncing dashboard data — this can take up to a minute…
+          Applying change and resyncing dashboard data — usually 10–20 seconds…
         </div>
       )}
       {error && (
@@ -349,7 +456,13 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
         <KpiBlock label="Programme (Monthly)" value={hasCostData ? fmtN(Math.round(safeeMonthly)) : '—'} sub={effectiveMonth} accent="#1A7A72" small />
         <KpiBlock label="Corporate Share of Payroll" value={hasCostData ? fmtPct(kifiyaSharePct) : '—'}
           sub={hasCostData ? `${fmtN(Math.round(kifiyaMonthly))} of ${fmtN(Math.round(totalMonthly))}` : 'No payroll data yet'} accent={ORANGE} />
-        <KpiBlock label="Active Overrides" value={loadingOv ? '—' : fmtN(overrides.length)} sub="Dashboard-only, not in BC" accent="#5B4B8A" small />
+        <KpiBlock
+          label="Active Overrides"
+          value={(loadingOv || loadingBsOv) ? '—' : fmtN(overrides.length + bsOverrides.length)}
+          sub={(loadingOv || loadingBsOv) ? 'Dashboard-only, not in BC' : `Dashboard-only, not in BC · click to view`}
+          accent="#5B4B8A" small
+          onClick={scrollToOverrides}
+        />
       </div>
 
       {/* ── Table ── */}
@@ -457,7 +570,9 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
                                 {/* Level 4: Employees — where Change Department lives */}
                                 {jtOpen && jt.employees.map(emp => {
                                   const isEditing = editingNo === emp.employeeNo
+                                  const isEditingSource = editingSourceNo === emp.employeeNo
                                   const hasOverride = !!overrideByNo[emp.employeeNo]
+                                  const hasSourceOverride = !!bsOverrideByNo[emp.employeeNo]
                                   const vc = emp.virtualCompany && emp.virtualCompany !== 'Unknown' ? emp.virtualCompany : ''
                                   const total = emp.kifiya + emp.safee
                                   const pctEmp = jt.monthly > 0 ? (total / jt.monthly) * 100 : 0
@@ -471,6 +586,9 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
                                         {hasOverride && (
                                           <span className="ml-1.5 text-[8px] font-extrabold px-1.5 py-0.5 rounded-full" style={{ background: `${TEAL}33`, color: TEAL }}>OVERRIDDEN</span>
                                         )}
+                                        {hasSourceOverride && (
+                                          <span className="ml-1.5 text-[8px] font-extrabold px-1.5 py-0.5 rounded-full" style={{ background: `${ORANGE}33`, color: ORANGE }}>SOURCE OVERRIDDEN</span>
+                                        )}
                                       </td>
                                       <td className="px-4 py-1.5 text-[10px] text-muted">{vc}</td>
                                       <td className="px-4 py-1.5" />
@@ -479,6 +597,7 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
                                       <td className="px-4 py-1.5 text-right tabular-nums text-[10px]" style={{ color: TEAL }}>{emp.kifiya ? fmtC(emp.kifiya) : '—'}</td>
                                       <td className="px-4 py-1.5 text-right tabular-nums text-[10px]" style={{ color: ORANGE }}>{emp.safee ? fmtC(emp.safee) : '—'}</td>
                                       <td className="px-4 py-1.5">
+                                        <div className="flex flex-col gap-1.5 items-start">
                                         {!isEditing ? (
                                           <button
                                             onClick={() => startEdit(emp)}
@@ -505,6 +624,31 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
                                             <button onClick={cancelEdit} disabled={busy} className="text-[10px] font-bold px-2 py-1 text-muted">Cancel</button>
                                           </div>
                                         )}
+                                        {!isEditingSource ? (
+                                          <button
+                                            onClick={() => startEditSource(emp)}
+                                            disabled={busy}
+                                            className="text-[10px] font-bold px-2.5 py-1 rounded-lg border border-border text-navy hover:border-navy transition-colors disabled:opacity-40"
+                                          >
+                                            Change Budget Source
+                                          </button>
+                                        ) : (
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <select
+                                              value={targetBudgetSource}
+                                              onChange={e => setTargetBudgetSource(e.target.value)}
+                                              className="text-[10px] rounded-lg px-2 py-1 bg-white text-navy border border-border"
+                                              style={{ minWidth: 140 }}
+                                            >
+                                              <option value="" disabled>Choose…</option>
+                                              <option value="KIFIYA">Corporate</option>
+                                              <option value="SAFEE">Programme</option>
+                                            </select>
+                                            <button onClick={() => applyChangeSource(emp)} disabled={busy} className="text-[10px] font-bold px-2.5 py-1 rounded-lg text-white disabled:opacity-40" style={{ background: ORANGE }}>Confirm</button>
+                                            <button onClick={cancelEditSource} disabled={busy} className="text-[10px] font-bold px-2 py-1 text-muted">Cancel</button>
+                                          </div>
+                                        )}
+                                        </div>
                                       </td>
                                     </tr>
                                   )
@@ -538,7 +682,7 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
       </div>
 
       {/* ── Active overrides — audit trail + revert ── */}
-      <div className="bg-white rounded-2xl border border-border shadow-card overflow-hidden">
+      <div ref={overridesPanelRef} className="bg-white rounded-2xl border border-border shadow-card overflow-hidden scroll-mt-4">
         <div className="px-5 pt-5 pb-3 border-b border-border">
           <h3 className="text-sm font-bold text-navy">Active Overrides {overrides.length > 0 && `(${overrides.length})`}</h3>
           <p className="text-[10px] text-muted mt-0.5">Reverting removes the override — the employee goes back to whatever Business Central reports on the next sync.</p>
@@ -549,25 +693,133 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
           <p className="text-xs px-5 py-4 text-muted">No overrides set — every employee is showing their Business Central department.</p>
         ) : (
           <div className="divide-y divide-border">
-            {overrides.map(o => (
-              <div key={o.employee_no} className="px-5 py-3 flex items-center gap-3 flex-wrap">
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs font-bold truncate text-navy">{o.employee_name || o.employee_no}</p>
-                  <p className="text-[10px] mt-0.5 text-muted">
-                    {dimensionNames[o.from_section] || o.from_section || 'Unknown'} → <span style={{ color: TEAL, fontWeight: 700 }}>{dimensionNames[o.section_code] || o.section_code}</span>
-                  </p>
-                  <p className="text-[10px] mt-0.5 text-muted">by {o.updated_by || 'unknown'} · {new Date(o.updated_at + 'Z').toLocaleString()}</p>
-                </div>
-                <button
-                  onClick={() => revert(o.employee_no)}
-                  disabled={busy}
-                  className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border transition-colors disabled:opacity-40"
-                  style={{ color: RED }}
-                >
-                  Revert
-                </button>
-              </div>
-            ))}
+            {overrides.map(o => {
+              const isOpen = historyOpenNo === o.employee_no
+              const history = historyByEmp[o.employee_no]
+              return (
+                <Fragment key={o.employee_no}>
+                  <div className="px-5 py-3 flex items-center gap-3 flex-wrap">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs font-bold truncate text-navy">{o.employee_name || o.employee_no}</p>
+                      <p className="text-[10px] mt-0.5 text-muted">
+                        {dimensionNames[o.from_section] || o.from_section || 'Unknown'} → <span style={{ color: TEAL, fontWeight: 700 }}>{dimensionNames[o.section_code] || o.section_code}</span>
+                      </p>
+                      <p className="text-[10px] mt-0.5 text-muted">by {o.updated_by || 'unknown'} · {new Date(o.updated_at + 'Z').toLocaleString()}</p>
+                    </div>
+                    <button
+                      onClick={() => toggleHistory(o.employee_no)}
+                      className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border text-muted hover:text-navy transition-colors"
+                    >
+                      {isOpen ? 'Hide history' : 'History'}
+                    </button>
+                    <button
+                      onClick={() => revert(o.employee_no)}
+                      disabled={busy}
+                      className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border transition-colors disabled:opacity-40"
+                      style={{ color: RED }}
+                    >
+                      Revert
+                    </button>
+                  </div>
+                  {isOpen && (
+                    <div className="px-5 pb-3 pt-1" style={{ background: '#F7FAFA' }}>
+                      {loadingHistory && !history ? (
+                        <p className="text-[11px] text-muted py-2">Loading history…</p>
+                      ) : !history || history.length === 0 ? (
+                        <p className="text-[11px] text-muted py-2">No change history recorded for this employee.</p>
+                      ) : (
+                        <ul className="space-y-1.5 py-2">
+                          {history.map((h, i) => (
+                            <li key={i} className="text-[11px] text-navy flex flex-wrap items-center gap-1">
+                              <span className="font-bold" style={{ color: h.action === 'revert' ? RED : TEAL }}>
+                                {h.action === 'revert' ? 'Reverted' : 'Set'}
+                              </span>
+                              <span className="text-muted">
+                                {dimensionNames[h.from_section] || h.from_section || 'Unknown'} → {dimensionNames[h.to_section] || h.to_section}
+                              </span>
+                              <span className="text-muted">· by {h.actor || 'unknown'} · {new Date(h.created_at + 'Z').toLocaleString()}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </Fragment>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ── Active budget source overrides — audit trail + revert ── */}
+      <div className="bg-white rounded-2xl border border-border shadow-card overflow-hidden">
+        <div className="px-5 pt-5 pb-3 border-b border-border">
+          <h3 className="text-sm font-bold text-navy">Active Budget Source Overrides {bsOverrides.length > 0 && `(${bsOverrides.length})`}</h3>
+          <p className="text-[10px] text-muted mt-0.5">
+            Relabels which book (Corporate/KIFIYA or Programme/SAFEE) this employee's payroll and pension count under on the dashboard — doesn't change Business Central's own payroll records.
+            Reverting removes the override — the employee goes back to whichever book BC's payroll rows actually belong to on the next sync.
+          </p>
+        </div>
+        {loadingBsOv ? (
+          <p className="text-xs px-5 py-4 text-muted">Loading…</p>
+        ) : bsOverrides.length === 0 ? (
+          <p className="text-xs px-5 py-4 text-muted">No budget source overrides set — every employee is showing whichever payroll book Business Central reports.</p>
+        ) : (
+          <div className="divide-y divide-border">
+            {bsOverrides.map(o => {
+              const isOpen = bsHistoryOpenNo === o.employee_no
+              const history = bsHistoryByEmp[o.employee_no]
+              return (
+                <Fragment key={o.employee_no}>
+                  <div className="px-5 py-3 flex items-center gap-3 flex-wrap">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs font-bold truncate text-navy">{o.employee_name || o.employee_no}</p>
+                      <p className="text-[10px] mt-0.5 text-muted">
+                        {BUDGET_SOURCE_LABEL[o.from_source] || o.from_source || 'Unknown'} → <span style={{ color: ORANGE, fontWeight: 700 }}>{BUDGET_SOURCE_LABEL[o.budget_source] || o.budget_source}</span>
+                      </p>
+                      <p className="text-[10px] mt-0.5 text-muted">by {o.updated_by || 'unknown'} · {new Date(o.updated_at + 'Z').toLocaleString()}</p>
+                    </div>
+                    <button
+                      onClick={() => toggleBsHistory(o.employee_no)}
+                      className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border text-muted hover:text-navy transition-colors"
+                    >
+                      {isOpen ? 'Hide history' : 'History'}
+                    </button>
+                    <button
+                      onClick={() => revertSource(o.employee_no)}
+                      disabled={busy}
+                      className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border transition-colors disabled:opacity-40"
+                      style={{ color: RED }}
+                    >
+                      Revert
+                    </button>
+                  </div>
+                  {isOpen && (
+                    <div className="px-5 pb-3 pt-1" style={{ background: '#F7FAFA' }}>
+                      {loadingBsHistory && !history ? (
+                        <p className="text-[11px] text-muted py-2">Loading history…</p>
+                      ) : !history || history.length === 0 ? (
+                        <p className="text-[11px] text-muted py-2">No change history recorded for this employee.</p>
+                      ) : (
+                        <ul className="space-y-1.5 py-2">
+                          {history.map((h, i) => (
+                            <li key={i} className="text-[11px] text-navy flex flex-wrap items-center gap-1">
+                              <span className="font-bold" style={{ color: h.action === 'revert' ? RED : ORANGE }}>
+                                {h.action === 'revert' ? 'Reverted' : 'Set'}
+                              </span>
+                              <span className="text-muted">
+                                {BUDGET_SOURCE_LABEL[h.from_source] || h.from_source || 'Unknown'} → {BUDGET_SOURCE_LABEL[h.to_source] || h.to_source}
+                              </span>
+                              <span className="text-muted">· by {h.actor || 'unknown'} · {new Date(h.created_at + 'Z').toLocaleString()}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </Fragment>
+              )
+            })}
           </div>
         )}
       </div>

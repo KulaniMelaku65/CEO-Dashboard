@@ -31,6 +31,30 @@ async function getBcStatic() {
   return _bcStaticCache;
 }
 
+// Cache of per-query BC fetch results, distinct from the one-time static cache above.
+// An override-triggered rebuild (department/budget-source reassignment — see
+// routes/department-overrides.js and routes/budget-source-overrides.js) only relabels
+// rows already in the last snapshot; it doesn't need a fresh ~minute-long round of BC
+// OData calls just to get the same rows back. A genuine resync (the "Latest" button,
+// cron) always passes bypassCache=true, which ignores AND refreshes these entries.
+const _bcDynamicCache = new Map(); // `${service}::${query||''}` -> rows
+function cachedBc(service, query, bypassCache) {
+  const key = `${service}::${query || ''}`;
+  if (!bypassCache && _bcDynamicCache.has(key)) return Promise.resolve(_bcDynamicCache.get(key));
+  return bc(service, query).then(rows => { _bcDynamicCache.set(key, rows); return rows; });
+}
+
+// Same reasoning as _bcDynamicCache above, applied to Superset chart fetches — an
+// override-triggered fast rebuild reuses the last chart payloads instead of re-hitting
+// Superset for all 16 charts.
+const _supersetCache = new Map();
+async function cachedSuperset(chartId, bypassCache) {
+  if (!bypassCache && _supersetCache.has(chartId)) return _supersetCache.get(chartId);
+  const data = await fetchSuperset(chartId);
+  _supersetCache.set(chartId, data);
+  return data;
+}
+
 async function fetchSuperset(chartId, attempt = 0) {
   try {
     const ctrl = new AbortController();
@@ -89,8 +113,9 @@ function sumRange(rows, k, af = 'accountNo', amf = 'amount') {
     .reduce((s, x) => s + num(x[amf]), 0);
 }
 
-/** Build dashboard JSON for a given date (YYYY-MM-DD). */
-async function buildSnapshot(targetDate) {
+/** Build dashboard JSON for a given date (YYYY-MM-DD). Pass { bypassCache: false } to reuse
+ *  the last fetch's BC rows instead of re-querying — see cachedBc() above. */
+async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   const today = new Date().toISOString().slice(0, 10);
   const IS_HISTORICAL = targetDate !== today;
 
@@ -103,8 +128,8 @@ async function buildSnapshot(targetDate) {
 
   let actuals = [], budgets = [], arAgingRows = [], apAgingRows = [];
   if (bcAvail) {
-    actuals = await bc('KFT_GL_Actuals', fy);
-    budgets = await bc('KFT_GL_Budget', budF);
+    actuals = await cachedBc('KFT_GL_Actuals', fy, bypassCache);
+    budgets = await cachedBc('KFT_GL_Budget', budF, bypassCache);
     console.log(`  BC: actuals ${actuals.length} rows, budget ${budgets.length} rows`);
     if (actuals.length === 0) console.warn('  WARNING: 0 actual rows — check FY_START / postingDate filter.');
     if (budgets.length === 0) console.warn(`  WARNING: 0 budget rows — check BUDGET_NAME='${CONFIG.BUDGET_NAME}'.`);
@@ -113,15 +138,27 @@ async function buildSnapshot(targetDate) {
     // rows. Best-effort: older BC instances/companies without these two custom API
     // pages yet shouldn't break the rest of the snapshot.
     [arAgingRows, apAgingRows] = await Promise.all([
-      bc('KFT_AR_Aging').catch(() => []),
-      bc('KFT_AP_Aging').catch(() => [])
+      cachedBc('KFT_AR_Aging', undefined, bypassCache).catch(() => []),
+      cachedBc('KFT_AP_Aging', undefined, bypassCache).catch(() => [])
     ]);
   } else {
     console.warn('  BC not configured — skipping BC data, Superset-only snapshot');
   }
 
+  // `budgets` above carries the FULL year's pre-entered monthly budget lines — KFT_GL_Budget
+  // has no date filter, unlike `actuals`' `fy` filter (which has no upper bound either, but
+  // naturally stops at "now" since postings for months that haven't happened don't exist
+  // yet). That's needed as-is for the per-month budget arrays further down (so a future month
+  // like December still shows its planned figure in the monthly chart), but every genuinely
+  // "YTD" aggregate — the headline KPI cards and their line-item drilldowns below, both
+  // labeled "Budget vs Actual — YTD through <date>" on the frontend — must stop at the same
+  // month `actuals` does, or "YTD budget" silently becomes "full-year budget" and overstates
+  // the budget side of every YTD comparison by however many months remain in the year.
+  const ytdCutoff = new Date(targetDate + 'T23:59:59');
+  const ytdBudgets = budgets.filter(x => x.budgetDate && new Date(x.budgetDate) <= ytdCutoff);
+
   const A = k => sumRange(actuals, k);
-  const B = k => sumRange(budgets, k);
+  const B = k => sumRange(ytdBudgets, k);
 
   const revA = -A('revenue'),  revB = B('revenue');
   const cosA =  A('cosBpass') + A('cosProduct'),  cosB = B('cosBpass') + B('cosProduct');
@@ -607,15 +644,15 @@ async function buildSnapshot(targetDate) {
   };
 
   const lineDrilldowns = {
-    'Revenue':       byRevenueLine(actuals, MGT_REV_LINES, budgets),
-    'Cost of Sales': byScheduleLine(actuals, MGT_COS_LINES, false, budgets),
+    'Revenue':       byRevenueLine(actuals, MGT_REV_LINES, ytdBudgets),
+    'Cost of Sales': byScheduleLine(actuals, MGT_COS_LINES, false, ytdBudgets),
     // "OPEX" (schedule row 1, salaries only) and "Expenses" (schedule row 30000, Total
     // OPEX = salaries + everything else) are two distinct cards — OPEX's own drilldown
     // is the same salaries-by-department data as the "HR Related Expenses" table nested
     // inside Expenses' breakdown, just surfaced as its own top-level card too.
-    'OPEX':          byScheduleLine(actuals, MGT_SAL_LINES, false, budgets),
-    'Expenses':      byDeptFromAccts(actuals, MGT_EXP, false, budgets),
-    'Financial Costs': byDeptFromAccts(actuals, MGT_FIN, false, budgets),
+    'OPEX':          byScheduleLine(actuals, MGT_SAL_LINES, false, ytdBudgets),
+    'Expenses':      byDeptFromAccts(actuals, MGT_EXP, false, ytdBudgets),
+    'Financial Costs': byDeptFromAccts(actuals, MGT_FIN, false, ytdBudgets),
     // Gross Profit is a derived subtotal, not its own account bucket — show the bridge instead.
     'Gross Profit': [
       { unit: 'Revenue',       actual: toM(mgtRevA),  budget: toM(revB)  },
@@ -623,8 +660,8 @@ async function buildSnapshot(targetDate) {
     ],
     // Two more ways to slice "Expenses" the KPI card doesn't split out on its own —
     // Salaries by department and OPEX by the schedule's own categories.
-    'HR Related Expenses': byScheduleLine(actuals, MGT_SAL_LINES, false, budgets),
-    'OPEX by Category':    byAcctCategory(actuals, MGT_OPEX_CATEGORIES, budgets)
+    'HR Related Expenses': byScheduleLine(actuals, MGT_SAL_LINES, false, ytdBudgets),
+    'OPEX by Category':    byAcctCategory(actuals, MGT_OPEX_CATEGORIES, ytdBudgets)
   };
 
   const budgetActual = { lineDrilldowns, lines: [
@@ -895,17 +932,17 @@ async function buildSnapshot(targetDate) {
     const ytdEBMgn18 = mgtRevA18 ? parseFloat((mgtEbA18 / mgtRevA18 * 100).toFixed(1)) : null;
 
     const lineDrilldowns18 = {
-      'Revenue':       byRevenueLine(actuals, MGT_REV_LINES_I18, budgets),
-      'Cost of Sales': byScheduleLine(actuals, MGT_COS_LINES_I18, false, budgets),
-      'OPEX':            byScheduleLine(actuals, MGT_SAL_LINES_I18, false, budgets),
-      'Expenses':        byDeptFromAccts(actuals, MGT_EXP_I18, false, budgets),
-      'Financial Costs': byDeptFromAccts(actuals, MGT_FIN_I18, false, budgets),
+      'Revenue':       byRevenueLine(actuals, MGT_REV_LINES_I18, ytdBudgets),
+      'Cost of Sales': byScheduleLine(actuals, MGT_COS_LINES_I18, false, ytdBudgets),
+      'OPEX':            byScheduleLine(actuals, MGT_SAL_LINES_I18, false, ytdBudgets),
+      'Expenses':        byDeptFromAccts(actuals, MGT_EXP_I18, false, ytdBudgets),
+      'Financial Costs': byDeptFromAccts(actuals, MGT_FIN_I18, false, ytdBudgets),
       'Gross Profit': [
         { unit: 'Revenue',       actual: toM(mgtRevA18),  budget: toM(revB)  },
         { unit: 'Cost of Sales', actual: toM(-mgtCosA18), budget: toM(-cosB) }
       ],
-      'HR Related Expenses': byScheduleLine(actuals, MGT_SAL_LINES_I18, false, budgets),
-      'OPEX by Category':    byAcctCategory(actuals, MGT_OPEX_CATEGORIES_I18, budgets)
+      'HR Related Expenses': byScheduleLine(actuals, MGT_SAL_LINES_I18, false, ytdBudgets),
+      'OPEX by Category':    byAcctCategory(actuals, MGT_OPEX_CATEGORIES_I18, ytdBudgets)
     };
 
     // `label` carries the FS-IFRS 18 schedule's own row description — Financial
@@ -1146,7 +1183,7 @@ async function buildSnapshot(targetDate) {
 
   let glAccountNames = {};
   try {
-    const glAccts = await bc('KFT_GL_Accounts');
+    const glAccts = await cachedBc('KFT_GL_Accounts', undefined, bypassCache);
     glAccts.forEach(a => { if (a.no && a.name) glAccountNames[a.no] = a.name; });
   } catch (e) {
     console.warn('  KFT_GL_Accounts not reachable:', e.message);
@@ -1157,7 +1194,7 @@ async function buildSnapshot(targetDate) {
   const capexOut    = Math.abs(A('wip'));
   const operatingOut = Math.abs(cosA) + Math.abs(totOpexA);
 
-  const bank = bcAvail ? await bc('KFT_Bank_Ledger', fy) : [];
+  const bank = bcAvail ? await cachedBc('KFT_Bank_Ledger', fy, bypassCache) : [];
   bank.sort((a, b) => new Date(a.postingDate) - new Date(b.postingDate));
 
   const collByMonth = Array(12).fill(0);
@@ -1206,8 +1243,8 @@ async function buildSnapshot(targetDate) {
   let bsRows, glAccounts;
   if (IS_HISTORICAL) {
     const [glE, rawGlAccounts] = await Promise.all([
-      bcAvail ? bc('KFT_GL_Entries', `?$filter=incomeBalance eq 'Balance Sheet' and postingDate le ${targetDate}`) : Promise.resolve([]),
-      bcAvail ? bc('KFT_GL_Accounts').catch(() => []) : Promise.resolve([])
+      bcAvail ? cachedBc('KFT_GL_Entries', `?$filter=incomeBalance eq 'Balance Sheet' and postingDate le ${targetDate}`, bypassCache) : Promise.resolve([]),
+      bcAvail ? cachedBc('KFT_GL_Accounts', undefined, bypassCache).catch(() => []) : Promise.resolve([])
     ]);
     glAccounts = rawGlAccounts;
     const bsMap = {};
@@ -1215,8 +1252,8 @@ async function buildSnapshot(targetDate) {
     bsRows = Object.entries(bsMap).map(([accountNo, balance]) => ({ accountNo, balance }));
   } else {
     [bsRows, glAccounts] = await Promise.all([
-      bcAvail ? bc('KFT_GL_Balances') : Promise.resolve([]),
-      bcAvail ? bc('KFT_GL_Accounts').catch(() => []) : Promise.resolve([])
+      bcAvail ? cachedBc('KFT_GL_Balances', undefined, bypassCache) : Promise.resolve([]),
+      bcAvail ? cachedBc('KFT_GL_Accounts', undefined, bypassCache).catch(() => []) : Promise.resolve([])
     ]);
   }
 
@@ -1438,10 +1475,10 @@ async function buildSnapshot(targetDate) {
   }
 
   let [employees, headcountRows, rawDimVals, empHist] = await Promise.all([
-    bcAvail ? bc('GetEmployee').catch(() => [])                                           : Promise.resolve([]),
-    bcAvail ? bc('KFT_Employee_Headcount').catch(() => [])                                : Promise.resolve([]),
-    bcAvail ? bc('KFT_Dimension_Values', '?$orderby=dimensionCode,code').catch(() => []) : Promise.resolve([]),
-    bcAvail ? bc('KFT_Employment_History').catch(() => [])                                : Promise.resolve([])
+    bcAvail ? cachedBc('GetEmployee', undefined, bypassCache).catch(() => [])                                           : Promise.resolve([]),
+    bcAvail ? cachedBc('KFT_Employee_Headcount', undefined, bypassCache).catch(() => [])                                : Promise.resolve([]),
+    bcAvail ? cachedBc('KFT_Dimension_Values', '?$orderby=dimensionCode,code', bypassCache).catch(() => []) : Promise.resolve([]),
+    bcAvail ? cachedBc('KFT_Employment_History', undefined, bypassCache).catch(() => [])                                : Promise.resolve([])
   ]);
 
   // Known vendors/companies with a BC-side data error putting them under a plain
@@ -1470,6 +1507,15 @@ async function buildSnapshot(targetDate) {
   headcountRows.forEach(r => {
     if (deptOverrides[r.AuxiliaryIndex1]) r.businessUnitDept = deptOverrides[r.AuxiliaryIndex1];
   });
+
+  // Manual Budget Source (Corporate/KIFIYA vs Programme/SAFEE) overrides — same
+  // dashboard-only philosophy as deptOverrides above, but applied much further down
+  // (see the two "budgetSourceOverrides" uses below): Budget Source isn't a field on the
+  // headcount row at all, it's decided per payroll row by which BC payroll book it came
+  // from, so this map is only consulted once payroll rows exist to relabel.
+  const budgetSourceOverrides = {};
+  db.prepare('SELECT employee_no, budget_source FROM budget_source_overrides').all()
+    .forEach(r => { budgetSourceOverrides[r.employee_no] = r.budget_source; });
 
   // Persist every employee's job title (KFT_Employee_Headcount now covers Active and
   // Inactive/Terminated/New — its BC-side active-only filter was removed). A minority of
@@ -2182,7 +2228,7 @@ async function buildSnapshot(targetDate) {
     let [stdPay, progPay, consPay, stdPT, progPT, rawDirectPay] = await Promise.all(
       payrollQueryNames.map(name =>
         bcAvail
-          ? bc(name).catch(err => {
+          ? cachedBc(name, undefined, bypassCache).catch(err => {
               console.error(`  ERROR: BC query '${name}' failed — ${err.message || err}. Payroll data from this source will be MISSING from the snapshot.`);
               return [];
             })
@@ -2515,7 +2561,11 @@ async function buildSnapshot(targetDate) {
     // Salary instead of falling all the way back to 11% of Total Earning.
     const ptKifiyaBasicByEmpMonth = {};
     const ptSafeeBasicByEmpMonth  = {};
-    [...stdPT.map(r => ({ ...r, _ptSource: 'KIFIYA' })), ...progPT.map(r => ({ ...r, _ptSource: 'SAFEE' }))].forEach(r => {
+    [...stdPT.map(r => ({ ...r, _ptSource: 'KIFIYA' })), ...progPT.map(r => ({ ...r, _ptSource: 'SAFEE' }))]
+      // Budget Source override relabels pension's source too, so an overridden employee's
+      // Corporate/Programme totals (which include pension) stay internally consistent.
+      .map(r => budgetSourceOverrides[r.employeeNo] ? { ...r, _ptSource: budgetSourceOverrides[r.employeeNo] } : r)
+      .forEach(r => {
       if (!r.payrollPeriod || !r.employeeNo) return;
       const d = new Date(r.payrollPeriod);
       if (isNaN(d.getTime())) return;
@@ -2678,6 +2728,16 @@ async function buildSnapshot(targetDate) {
       if (r.payrollSource !== 'KIFIYA') return;
       const type = r.employeeType || empNoToType[r.employeeNo] || '';
       if (type === 'Individual Consultant') r.payrollSource = 'SAFEE';
+    });
+
+    // Manual Budget Source override — applied LAST, after the Individual Consultant
+    // correction above, so an explicit override always wins regardless of employee type.
+    // Relabels every one of this employee's payroll rows (standard, programme, consultant,
+    // direct-pay alike) to the chosen source; pension was already relabeled via _ptSource
+    // further up. "Dual-hatted" employees (payrollSource would otherwise read "Both" on
+    // the frontend) collapse entirely onto the override's source.
+    allPay.forEach(r => {
+      if (r.employeeNo && budgetSourceOverrides[r.employeeNo]) r.payrollSource = budgetSourceOverrides[r.employeeNo];
     });
 
     // employeeNo → jobTitle ("Job Description") via headcount name bridge
@@ -3183,11 +3243,11 @@ async function buildSnapshot(targetDate) {
   // Superset charts — fetched daily alongside BC, stored in SQLite
   const [c1, c10, c15, c19, c23, c27, c29, c36, c37, c38,
          c53, c89, c95, c104, c106, c107] = await Promise.all([
-    fetchSuperset(1),   fetchSuperset(10),  fetchSuperset(15),  fetchSuperset(19),
-    fetchSuperset(23),  fetchSuperset(27),  fetchSuperset(29),  fetchSuperset(36),
-    fetchSuperset(37),  fetchSuperset(38),
-    fetchSuperset(53),  fetchSuperset(89),  fetchSuperset(95),
-    fetchSuperset(104), fetchSuperset(106), fetchSuperset(107)
+    cachedSuperset(1, bypassCache),   cachedSuperset(10, bypassCache),  cachedSuperset(15, bypassCache),  cachedSuperset(19, bypassCache),
+    cachedSuperset(23, bypassCache),  cachedSuperset(27, bypassCache),  cachedSuperset(29, bypassCache),  cachedSuperset(36, bypassCache),
+    cachedSuperset(37, bypassCache),  cachedSuperset(38, bypassCache),
+    cachedSuperset(53, bypassCache),  cachedSuperset(89, bypassCache),  cachedSuperset(95, bypassCache),
+    cachedSuperset(104, bypassCache), cachedSuperset(106, bypassCache), cachedSuperset(107, bypassCache)
   ]);
   console.log(`  Superset: ${[c1,c10,c15,c19,c23,c27,c29,c36,c37,c38,c53,c89,c95,c104,c106,c107].filter(Boolean).length}/16 charts loaded`);
 
@@ -3397,11 +3457,221 @@ async function buildSnapshot(targetDate) {
   let procurement = null;
   if (bcAvail && !IS_HISTORICAL) {
     try {
-      procurement = await buildProcurement(targetDate);
+      procurement = await buildProcurement(targetDate, bypassCache);
       const ep = procurement.endpoints;
       console.log(`  Procurement: ${procurement.po.rows.length} POs, ${procurement.spend.rows.length} spend lines, ${procurement.commitments.entries} commitments; endpoints ok ${Object.values(ep).filter(e => e.ok).length}/${Object.keys(ep).length}`);
     } catch (e) {
       console.warn('  Procurement build failed:', e.message);
+    }
+  }
+
+  // P&L by Business Line — BUS-003 PL / BUS-004PL / BUS-007 PL, three Account Schedules
+  // added in BC specifically for this (ScheduleName values confirmed live against
+  // KFT_MGT_RPT_Lines, not guessed — 'BUS-004PL' has no space before 'PL', unlike the
+  // other two). Unlike M-MGT-RPT, every Total/subtotal/margin row in these three
+  // schedules (Total revenue, KFT-Total Cost of Sales, Total OPEX, Net Profit, EBITDA,
+  // both margin %) is a byte-for-byte copy of the company-wide M-MGT-RPT formulas —
+  // e.g. "Total revenue" sums all 14 company-wide revenue accounts (5013-5026) in all
+  // three schedules alike. Using those rows as written would show the same
+  // whole-company total on all three business-line pages. Only the individually
+  // hand-picked leaf accounts are genuinely scoped to that line — identified as rows
+  // where Totaling is literally just the row's own account number (not a formula) and
+  // Indentation > 0 (which excludes the section-header rows that reuse an anchor
+  // account number, e.g. "Revenue" itself sits on account 5010 at Indentation 0). Every
+  // total below is computed locally from just those leaf accounts.
+  const BUSINESS_LINE_SCHEDULES = [
+    { code: 'BUS-003', name: 'Sharia Finance & Market Solutions',  scheduleName: 'BUS-003 PL' },
+    { code: 'BUS-004', name: 'Smart Mobility',                     scheduleName: 'BUS-004PL'  },
+    { code: 'BUS-007', name: 'Financial & Market Linkage Solutions', scheduleName: 'BUS-007 PL' }
+  ];
+  let businessLines = [];
+  if (bcAvail) {
+    try {
+      const { mgtLines: mgtLinesForBL } = await getBcStatic();
+      const monthsForBL = Array.from({ length: lastDataM + 1 }, (_, i) => i);
+      const months = monthsForBL.length || 1;
+
+      businessLines = BUSINESS_LINE_SCHEDULES.map(({ code, name, scheduleName }) => {
+        const detailRows = mgtLinesForBL.filter(r =>
+          r.ScheduleName === scheduleName && r.TotalingType === 'Posting Accounts' &&
+          r.RowNo && r.Totaling === r.RowNo && Number(r.Indentation) > 0
+        );
+
+        const revenueLines = [], cosLines = [], opexLines = [], salaryLines = [];
+        detailRows.forEach(r => {
+          const acct = r.RowNo;
+          const line = { account: acct, description: r.Description || acct };
+          if (inRange(acct, CONFIG.ranges.revenue)) revenueLines.push(line);
+          else if (inRange(acct, CONFIG.ranges.cosBpass) || inRange(acct, CONFIG.ranges.cosProduct)) cosLines.push(line);
+          else if (inRange(acct, CONFIG.ranges.salaries)) salaryLines.push(line);
+          else if (inRange(acct, CONFIG.ranges.opexA) || inRange(acct, CONFIG.ranges.opexB)) opexLines.push(line);
+        });
+
+        // Per-account monthly series (actual + budget), so the frontend can recompute
+        // every figure on this page — KPI cards, P&L statement, mix tables, takeaways —
+        // for any month/quarter selection, the same way Financial Performance's dimActual
+        // lets it recompute under a VC/BU filter without another round trip. Budget is
+        // summed the same way every other budget figure in this file is (Math.abs, since
+        // BC's budget entries aren't credit/debit-signed the way GL postings are) — kept
+        // even if these niche accounts turn out to carry no budget, so the page degrades
+        // to actual-only rather than breaking.
+        const acctMonthly = acct => {
+          const arr = Array(12).fill(0);
+          actuals.forEach(x => {
+            if (String(x.accountNo) !== acct) return;
+            const mi = x.postingDate ? new Date(x.postingDate).getMonth() : -1;
+            if (mi >= 0) arr[mi] += num(x.amount);
+          });
+          return arr;
+        };
+        const acctMonthlyBudget = acct => {
+          const arr = Array(12).fill(0);
+          budgets.forEach(x => {
+            if (String(x.accountNo) !== acct) return;
+            const mi = x.budgetDate ? new Date(x.budgetDate).getMonth() : -1;
+            if (mi >= 0) arr[mi] += Math.abs(num(x.amount));
+          });
+          return arr;
+        };
+        const sumArrays = arrs => Array(12).fill(0).map((_, i) => arrs.reduce((s, a) => s + a[i], 0));
+        const sumAll = arr => arr.reduce((s, v) => s + v, 0);
+
+        [...revenueLines, ...cosLines, ...salaryLines, ...opexLines].forEach(l => {
+          l.monthly = acctMonthly(l.account);
+          l.budgetMonthly = acctMonthlyBudget(l.account);
+        });
+
+        // Revenue accounts are credit-normal (negative in GL postings) — negated here,
+        // same convention as every other revenue figure in this file.
+        const revenueMonthly       = sumArrays(revenueLines.map(l => l.monthly)).map(v => -v);
+        const revenueBudgetMonthly = sumArrays(revenueLines.map(l => l.budgetMonthly));
+        const costOfSalesMonthly       = sumArrays(cosLines.map(l => l.monthly));
+        const costOfSalesBudgetMonthly = sumArrays(cosLines.map(l => l.budgetMonthly));
+        const salariesMonthly       = sumArrays(salaryLines.map(l => l.monthly));
+        const salariesBudgetMonthly = sumArrays(salaryLines.map(l => l.budgetMonthly));
+        const opexMonthly       = sumArrays(opexLines.map(l => l.monthly));
+        const opexBudgetMonthly = sumArrays(opexLines.map(l => l.budgetMonthly));
+
+        const revenue  = sumAll(revenueMonthly);
+        const cos      = sumAll(costOfSalesMonthly);
+        const salaries = sumAll(salariesMonthly);
+        const opex     = sumAll(opexMonthly);
+        const revenueBudget  = sumAll(revenueBudgetMonthly);
+        const costOfSalesBudget = sumAll(costOfSalesBudgetMonthly);
+        const salariesBudget = sumAll(salariesBudgetMonthly);
+        const opexBudget     = sumAll(opexBudgetMonthly);
+
+        const grossProfit  = revenue - cos;
+        const totalOpex    = salaries + opex;
+        const ebitda        = grossProfit - totalOpex; // Net Profit === EBITDA here: these
+        // schedules allocate no Depreciation/Amortization or Financial Costs per line
+        // (same as the sample reports — "Net profit" and "EBITDA (as reported)" always
+        // matched), so there is nothing further to subtract.
+        const grossProfitBudget = revenueBudget - costOfSalesBudget;
+        const totalOpexBudget   = salariesBudget + opexBudget;
+        const ebitdaBudget      = grossProfitBudget - totalOpexBudget;
+        const grossMarginPct  = revenue ? Math.round(grossProfit / revenue * 1000) / 10 : null;
+        const ebitdaMarginPct = revenue ? Math.round(ebitda / revenue * 1000) / 10 : null;
+
+        // Per-account revenue mix, actual only, sorted largest first — a zero-actual line
+        // still appears, since a configured account with no postings yet is itself worth
+        // surfacing (the sample reports call this out explicitly as a "diversification gap").
+        const revenueMix = revenueLines.map(l => {
+          const amt = -sumAll(l.monthly);
+          return { description: l.description, account: l.account, actual: toM(amt), pct: revenue ? Math.round(amt / revenue * 1000) / 10 : 0 };
+        }).sort((a, b) => b.actual - a.actual);
+
+        const opexDetail = [...salaryLines, ...opexLines].map(l => {
+          const amt = sumAll(l.monthly);
+          return { description: l.description, account: l.account, actual: toM(amt) };
+        }).sort((a, b) => b.actual - a.actual);
+
+        // Per-account Cost of Sales breakdown, same shape as revenueMix — the P&L
+        // statement table lists these individually (e.g. "FMLS Project" vs "Financial
+        // and Market Linkage solutions"), not just the Cost of Sales total.
+        const costOfSalesMix = cosLines.map(l => {
+          const amt = sumAll(l.monthly);
+          return { description: l.description, account: l.account, actual: toM(amt), pct: cos ? Math.round(amt / cos * 1000) / 10 : 0 };
+        }).sort((a, b) => b.actual - a.actual);
+
+        const avgMonthlyRevenueM = toM(revenue / months);
+        const avgMonthlyEbitdaM  = toM(ebitda / months);
+
+        // Deterministic, number-driven key takeaways — same substance as the hand-built
+        // sample reports (concentration, margin, unallocated OPEX, zero-revenue lines,
+        // run-rate), computed from the actual figures rather than fixed wording.
+        const takeaways = [];
+        const nonZeroMix = revenueMix.filter(r => r.actual !== 0);
+        const zeroMix = revenueMix.filter(r => r.actual === 0);
+        if (revenue !== 0) {
+          if (nonZeroMix.length > 1) {
+            takeaways.push(`Revenue of ETB ${toM(revenue)}M across ${nonZeroMix.length} active revenue line(s); ${nonZeroMix[0].description} alone contributes ${nonZeroMix[0].pct}%.`);
+          } else if (nonZeroMix.length === 1) {
+            takeaways.push(`Revenue of ETB ${toM(revenue)}M, entirely from ${nonZeroMix[0].description}.`);
+          }
+          takeaways.push(`Cost of sales of ETB ${toM(cos)}M (${Math.round(cos / revenue * 1000) / 10}% of revenue) gives a gross margin of ${grossMarginPct}%.`);
+        }
+        if (salaries === 0 && opex === 0) {
+          takeaways.push(`No salaries or OPEX are allocated to this line, so EBITDA of ETB ${toM(ebitda)}M does not reflect fully-loaded profitability.`);
+        } else if (salaries === 0) {
+          takeaways.push(`No salaries are allocated; OPEX of ETB ${toM(opex)}M is included, but EBITDA is still not fully-loaded profitability.`);
+        }
+        if (zeroMix.length > 0) {
+          takeaways.push(`${zeroMix.map(r => r.description).join(', ')} ${zeroMix.length > 1 ? 'are' : 'is'} set up but recorded no revenue in the period.`);
+        }
+        if (revenue !== 0) {
+          takeaways.push(`Run-rate of ETB ${avgMonthlyRevenueM}M revenue per month implies ETB ${toM(revenue / months * 12)}M on a 12-month basis.`);
+        }
+
+        return {
+          code, name, scheduleName, months,
+          revenue: toM(revenue),
+          costOfSales: toM(cos),
+          grossProfit: toM(grossProfit),
+          grossMarginPct,
+          salaries: toM(salaries),
+          opex: toM(opex),
+          totalOpex: toM(totalOpex),
+          netProfit: toM(ebitda),
+          ebitda: toM(ebitda),
+          ebitdaMarginPct,
+          // Budget YTD — null-safe for the frontend badge: these niche per-line accounts
+          // may carry no budget postings at all, in which case every *Budget field is 0
+          // and the UI should just omit the "vs budget" comparison rather than show it.
+          revenueBudget: toM(revenueBudget),
+          costOfSalesBudget: toM(costOfSalesBudget),
+          grossProfitBudget: toM(grossProfitBudget),
+          totalOpexBudget: toM(totalOpexBudget),
+          ebitdaBudget: toM(ebitdaBudget),
+          avgMonthlyRevenue: avgMonthlyRevenueM,
+          avgMonthlyEbitda: avgMonthlyEbitdaM,
+          costOfSalesToRevenuePct: revenue ? Math.round(cos / revenue * 1000) / 10 : null,
+          opexToRevenuePct: revenue ? Math.round(totalOpex / revenue * 1000) / 10 : null,
+          revenueMix,
+          costOfSalesMix,
+          opexDetail,
+          takeaways,
+          // Monthly series (actual + budget), scaled to ETB millions like every other
+          // figure in this snapshot (toM) — for client-side period filtering/MoM/QoQ, same
+          // (category, month) shape Financial Performance's monthlyLines already uses.
+          monthly: {
+            revenue: revenueMonthly.map(toM), revenueBudget: revenueBudgetMonthly.map(toM),
+            costOfSales: costOfSalesMonthly.map(toM), costOfSalesBudget: costOfSalesBudgetMonthly.map(toM),
+            salaries: salariesMonthly.map(toM), salariesBudget: salariesBudgetMonthly.map(toM),
+            opex: opexMonthly.map(toM), opexBudget: opexBudgetMonthly.map(toM),
+          },
+          // Per-account monthly series (also scaled to M), for recomputing revenueMix/
+          // costOfSalesMix/opexDetail and the full P&L statement under any period filter.
+          accounts: {
+            revenue: revenueLines.map(l => ({ account: l.account, description: l.description, monthly: l.monthly.map(toM), budgetMonthly: l.budgetMonthly.map(toM) })),
+            costOfSales: cosLines.map(l => ({ account: l.account, description: l.description, monthly: l.monthly.map(toM), budgetMonthly: l.budgetMonthly.map(toM) })),
+            salaries: salaryLines.map(l => ({ account: l.account, description: l.description, monthly: l.monthly.map(toM), budgetMonthly: l.budgetMonthly.map(toM) })),
+            opex: opexLines.map(l => ({ account: l.account, description: l.description, monthly: l.monthly.map(toM), budgetMonthly: l.budgetMonthly.map(toM) })),
+          },
+        };
+      });
+    } catch (e) {
+      console.warn('  Business Line P&L build failed:', e.message);
     }
   }
 
@@ -3425,7 +3695,8 @@ async function buildSnapshot(targetDate) {
     financialSS: { revenueByBank },
     arAging,
     apAging,
-    procurement
+    procurement,
+    businessLines
   };
 }
 

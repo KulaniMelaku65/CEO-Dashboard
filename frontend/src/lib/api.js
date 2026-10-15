@@ -41,8 +41,9 @@ export const ai = {
 }
 
 export const budget = {
-  names: ()     => req('/api/bc/budget-names'),
-  data:  (name) => req(`/api/bc/budget/${encodeURIComponent(name)}`),
+  names:   ()     => req('/api/bc/budget-names'),
+  data:    (name) => req(`/api/bc/budget/${encodeURIComponent(name)}`),
+  default: ()     => req('/api/bc/budget-default'),
 }
 
 export const departmentOverrides = {
@@ -53,6 +54,18 @@ export const departmentOverrides = {
     body: JSON.stringify({ employeeNo, employeeName, fromSection, sectionCode })
   }),
   remove: (employeeNo) => req(`/api/department-overrides/${encodeURIComponent(employeeNo)}`, { method: 'DELETE' }),
+  history: (employeeNo) => req(`/api/department-overrides/${encodeURIComponent(employeeNo)}/history`),
+}
+
+export const budgetSourceOverrides = {
+  list: () => req('/api/budget-source-overrides'),
+  set: (employeeNo, employeeName, fromSource, budgetSource) => req('/api/budget-source-overrides', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ employeeNo, employeeName, fromSource, budgetSource })
+  }),
+  remove: (employeeNo) => req(`/api/budget-source-overrides/${encodeURIComponent(employeeNo)}`, { method: 'DELETE' }),
+  history: (employeeNo) => req(`/api/budget-source-overrides/${encodeURIComponent(employeeNo)}/history`),
 }
 
 export const kpi = {
