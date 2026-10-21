@@ -192,22 +192,31 @@ export default function HRPageReview({ data }) {
   const monthEvo = headcountMonthLabel
     ? hcEvoLabels.find(m => m.label === headcountMonthLabel)
     : null
-  // byBU has no further type/VC split, so only trust it for the overall KPI when those
-  // filters aren't also narrowing things (BU filter alone is fine — byBU is per-BU already).
-  const monthHeadcount = (monthEvo && filterType === 'All' && filterVC === 'All')
+  // byBU has no further type/VC/source split, so only trust it for the overall KPI when
+  // none of those are also narrowing things (BU filter alone is fine — byBU is per-BU already).
+  const monthHeadcount = (monthEvo && filterType === 'All' && filterVC === 'All' && filterSource === 'All')
     ? (filterBU === 'All' ? monthEvo.count : monthEvo.byBU?.[filterBU]?.count ?? 0)
     : null
 
   const totalHeadcount = useMemo(() => {
-    // Budget Source is a payroll-only concept with no representation in the live
-    // headcount table at all (same limitation documented elsewhere: "Budget Source has
-    // no historical reconstruction"), so validHC/filteredHC/monthHeadcount below would
-    // silently ignore this filter and always show the unfiltered total. Count unique
-    // payroll-derived employees instead whenever Source is actually narrowed —
-    // filteredPay already respects filterSource (and is isCountable-filtered).
-    if (filterSource !== 'All')
-      return new Set(filteredPay.map(r => r.employeeNo)).size
     if (monthHeadcount != null) return monthHeadcount
+    // Either "now" mode, or an explicit historical month that headcountEvolution's byBU
+    // can't answer (Type/VC/Source narrows things further than byBU's dimensions, or no
+    // reconstruction exists for that month at all). headcountMatrix/validHC/filteredHC below
+    // are always "today" snapshots with no month dimension, so they can only be trusted when
+    // no explicit historical month is selected. In "now" mode, count by r.isCountable (their
+    // CURRENT status). In historical-month mode, r.isCountable is still CURRENT status, not
+    // status as of THAT month — someone who has since left would be isCountable=false for
+    // every month of their employment, wrongly excluding them from a month they genuinely
+    // worked — so use vp !== 0 (actually paid that month) instead, the same point-in-time
+    // signal the BU table below uses, which already correctly excludes months before hire
+    // and months after leaving.
+    if (filterMonth !== 'All' || filterSource !== 'All') {
+      const countable = filteredPayAll.filter(r => filterMonth === 'All'
+        ? r.isCountable
+        : ((r.monthTotals[effectiveMonth] || 0) + (r.pensionMonthTotals?.[effectiveMonth] || 0)) !== 0)
+      return new Set(countable.map(r => r.employeeNo)).size
+    }
     const hcCount = (filterBU === 'All' && filterType === 'All' && filterVC === 'All')
       ? validHC.reduce((s, r) => s + r.count, 0)
       : filteredHC.reduce((s, r) => s + r.count, 0)
@@ -219,7 +228,7 @@ export default function HRPageReview({ data }) {
     if (hcCount === 0 && filteredPay.length > 0)
       return new Set(filteredPay.map(r => r.employeeNo)).size
     return hcCount
-  }, [validHC, filteredHC, filteredPay, filterBU, filterType, filterVC, filterSource, monthHeadcount])
+  }, [validHC, filteredHC, filteredPay, filteredPayAll, filterBU, filterType, filterVC, filterSource, filterMonth, effectiveMonth, monthHeadcount])
 
   const { totalMonthly, kifiyaMonthly, safeeMonthly } = useMemo(() => {
     let total = 0, kifiya = 0, safee = 0
@@ -303,20 +312,33 @@ export default function HRPageReview({ data }) {
     // as a cost row (tagged "Inactive" for clarity) without inflating Head Count.
     filteredPayAll.forEach(r => {
       const vp = (r.monthTotals[effectiveMonth] || 0) + (r.pensionMonthTotals?.[effectiveMonth] || 0)
-      if (vp === 0) return
 
       const parent = resolveParent(r.buCode)
       const bu  = getBU(parent, r.buName)
       const sec = getSection(bu, r.sectionCode, r.sectionName)
       const jt  = getJobTitle(sec, r.jobTitle)
 
+      // "Now"/latest mode (no explicit Month/Year picked): Head Count lands here based on
+      // r.isCountable, their CURRENT status — an active employee simply unpaid this
+      // particular month (e.g. a one-month payroll gap) is still head count, matching this
+      // page's "only counts Active employees" KPI card.
+      // Historical month selected: r.isCountable reflects CURRENT status, not status as of
+      // THAT month — someone who has since left would be isCountable=false for every month
+      // of their employment, wrongly dropping them from headcount even in months they
+      // genuinely worked (e.g. left in April — isCountable is now false for their Jan-April
+      // rows too). vp !== 0 (they were actually paid that month) is a far better signal of
+      // "did this person exist as an employee that month" than today's status, and also
+      // already correctly excludes months before they were hired (vp === 0 there) and months
+      // after they left (vp === 0 there too, once their payroll stops).
+      if (filterMonth === 'All' ? r.isCountable : vp !== 0) {
+        bu.activeEmpSet.add(r.employeeNo); sec.activeEmpSet.add(r.employeeNo); jt.activeEmpSet.add(r.employeeNo)
+      }
+      if (vp === 0) return
+
       bu.monthly += vp; sec.monthly += vp; jt.monthly += vp
       if (r.payrollSource === 'KIFIYA') { bu.kifiya += vp; sec.kifiya += vp; jt.kifiya += vp }
       else                              { bu.safee  += vp; sec.safee  += vp; jt.safee  += vp }
       bu.vcs.add(r.virtualCompany)
-      if (r.isCountable) {
-        bu.activeEmpSet.add(r.employeeNo); sec.activeEmpSet.add(r.employeeNo); jt.activeEmpSet.add(r.employeeNo)
-      }
 
       if (!jt.employees.has(r.employeeNo)) {
         jt.employees.set(r.employeeNo, {
@@ -336,7 +358,16 @@ export default function HRPageReview({ data }) {
     // history at all (e.g. very recent hires, or a month before any payroll has run
     // for them yet) who would otherwise be entirely missing from the drill-down.
     // Cost stays 0 for these (→ "—"), since there's nothing to show for effectiveMonth.
-    filteredRoster.forEach(r => {
+    // Skipped when Budget Source is filtered: the roster has no source field at all (same
+    // "payroll-only concept" limitation as totalHeadcount's KPI figure below), so someone
+    // with no payroll row can't be attributed to Corporate/Programme — including them here
+    // would silently un-filter the table's headcount back to the company-wide total.
+    // Also skipped whenever an explicit Month/Year is selected: the roster is who's active
+    // RIGHT NOW, not who existed as of that historical month — without this, someone hired
+    // this month (e.g. April) would wrongly show up (by name, with Head Count) in every
+    // earlier month too (e.g. March), since the roster doesn't know or care when they
+    // joined. The payroll-derived rows above already correctly scope by month via vp.
+    ;(filterSource === 'All' && filterMonth === 'All' ? filteredRoster : []).forEach(r => {
       const parent = resolveParent(r.buCode)
       const bu  = getBU(parent, r.buCode)
       const sec = getSection(bu, r.sectionCode, r.sectionName)
@@ -352,16 +383,53 @@ export default function HRPageReview({ data }) {
       }
     })
 
+    // Per-BU headcount from the live headcount matrix — the SAME source totalHeadcount's
+    // KPI card falls through to (hcCount) whenever a filter other than Month/Year narrows
+    // things (monthEvo has no Type/VC/Source dimensions). Without this, a BU row fell back
+    // straight to bu.activeEmpSet — built from filteredPayAll ∪ filteredRoster, a different
+    // population than headcountMatrix (e.g. Individual Consultant: headcountMatrix/KPI say
+    // 48, but payroll-countable-this-month ∪ live-roster says 56) — so the table's grand
+    // total silently stopped matching the KPI card the same way the Budget Source case did.
+    // headcountMatrix is always a "today" snapshot with no month dimension, so it's only
+    // trustworthy here in "now" mode (filterMonth === 'All') — otherwise it would silently
+    // override the correctly month-scoped bu.activeEmpSet.size below with today's count
+    // regardless of which historical month is selected.
+    const hcMatrixByBU = {}
+    if (filterMonth === 'All') {
+      headcountMatrix.forEach(r => {
+        if (filterType !== 'All' && r.employeeType   !== filterType) return
+        if (filterVC   !== 'All' && r.virtualCompany !== filterVC)   return
+        const parent = resolveParent(r.buCode)
+        hcMatrixByBU[parent] = (hcMatrixByBU[parent] || 0) + r.count
+      })
+    }
+
     const rows = Object.values(buMap)
       .map(bu => {
         // Month/year selected: use the point-in-time reconstruction for that BU instead
         // of "now" — same headcount source as the People & HR page for that month.
-        const buMonthEvo = (filterType === 'All' && filterVC === 'All') ? monthEvo?.byBU?.[bu.buCode] : null
-        const headcount = buMonthEvo ? buMonthEvo.count : bu.activeEmpSet.size
+        // Also bypassed when Budget Source is filtered: monthEvo has no source dimension
+        // at all, so byBU[...].count is always the unfiltered company-wide figure for that
+        // BU — using it here silently ignored the Source filter (this is what made the
+        // table's headcount stop matching the KPI card's totalHeadcount above).
+        const buMonthEvo = (filterType === 'All' && filterVC === 'All' && filterSource === 'All') ? monthEvo?.byBU?.[bu.buCode] : null
+        // hcMatrixByBU only covers Type/VC, not Budget Source (headcountMatrix has no
+        // source dimension either) — same reasoning as totalHeadcount's own KPI logic,
+        // which only trusts hcCount when filterSource === 'All' too.
+        const hcMatrixCount = filterSource === 'All' ? hcMatrixByBU[bu.buCode] : null
+        const headcount = buMonthEvo ? buMonthEvo.count
+          : (hcMatrixCount != null && hcMatrixCount > 0) ? hcMatrixCount
+          : bu.activeEmpSet.size
 
         const sections = Object.values(bu.sections)
           .map(sec => {
+            // A job title bucket gets created the moment ANY row (in any month) touches it,
+            // so one with nobody in jt.employees for this specific effectiveMonth (no one
+            // paid, and no live-roster backstop entry) is a leftover from a different
+            // month's activity — drop it instead of showing an empty "0 headcount" row.
+            // If that job title gains someone again next month, it reappears on its own.
             const jobTitles = Object.values(sec.jobTitles)
+              .filter(jt => jt.employees.size > 0)
               .map(jt => ({
                 jobTitle:  jt.jobTitle,
                 headcount: jt.activeEmpSet.size,
@@ -381,6 +449,9 @@ export default function HRPageReview({ data }) {
               jobTitles
             }
           })
+          // Same reasoning one level up: a section with no job titles left this month
+          // (every one of them was emptied by the filter above) has nothing to show either.
+          .filter(sec => sec.jobTitles.length > 0)
           .sort((a, b) => b.monthly - a.monthly || a.sectionName.localeCompare(b.sectionName))
 
         return {
@@ -395,7 +466,7 @@ export default function HRPageReview({ data }) {
       .sort((a, b) => b.monthly - a.monthly || a.buName.localeCompare(b.buName))
 
     return { tableRows: rows }
-  }, [filteredPayAll, filteredRoster, effectiveMonth, allBUs, filterType, filterVC, monthEvo])
+  }, [filteredPayAll, filteredRoster, effectiveMonth, filterMonth, allBUs, filterType, filterVC, filterSource, monthEvo, headcountMatrix])
 
   const grandMonthly   = tableRows.reduce((s, r) => s + r.monthly, 0)
   const grandHeadcount = tableRows.reduce((s, r) => s + r.headcount, 0)

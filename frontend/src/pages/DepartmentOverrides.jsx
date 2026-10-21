@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useRef, Fragment } from 'react'
 import PeopleOpsFilterBar from '../components/PeopleOpsFilterBar.jsx'
 import ExportButton from '../components/ExportButton.jsx'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
-import { departmentOverrides, budgetSourceOverrides as bsOverrideApi } from '../lib/api.js'
+import { departmentOverrides, budgetSourceOverrides as bsOverrideApi, payrollCurrencyCorrections as currencyApi } from '../lib/api.js'
 import { buildEmployeeExportRows, buildExportMeta, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
 import { compareByTitleRank } from '../lib/titleRank.js'
 
@@ -37,7 +37,12 @@ function KpiBlock({ label, value, sub, accent, small, onClick }) {
   )
 }
 
-export default function DepartmentOverrides({ data, onDataRefresh }) {
+export default function DepartmentOverrides({ data, onDataRefresh, currentUser }) {
+  // Payroll Currency Corrections is gated separately from the rest of this page — see
+  // routes/payroll-currency-corrections.js's requireFeatureAccess and AdminUsers.jsx's
+  // "Sensitive features" toggle. Not everyone who can reach Organization Mapping (for
+  // Department/Budget Source overrides) should also be able to relabel payroll currency.
+  const canManageCurrency = !!currentUser?.isAdmin || !!currentUser?.pageIds?.includes('payroll-currency-corrections')
   const hr  = data?.hr           || {}
   const rev = data?.hrReview     || {}
   const ec  = data?.employeeCost || {}
@@ -74,6 +79,17 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
   const [bsHistoryByEmp, setBsHistoryByEmp]   = useState({})
   const [loadingBsHistory, setLoadingBsHistory] = useState(false)
 
+  // Payroll Currency Corrections — a third, independent correction type, but unlike
+  // department/budget source it isn't a standing employee attribute editable from a table
+  // row: it corrects one specific voucher's wrong currency tag for one specific month (see
+  // backend/db.js's payroll_currency_corrections). So instead of an Action-column button,
+  // this is its own small form + list panel, keyed by voucher number rather than employee.
+  const [ccCorrections, setCcCorrections]   = useState([])
+  const [loadingCc, setLoadingCc]           = useState(true)
+  const [ccForm, setCcForm] = useState({ voucherNo: '', employeeNo: '', employeeName: '', correctCurrency: 'ETB', note: '' })
+  const [ccBusy, setCcBusy]   = useState(false)
+  const [ccError, setCcError] = useState('')
+
   // Scroll target for the "Active Overrides" KPI card — clicking it jumps straight to the
   // audit-trail panels below instead of making the admin hunt for them by scrolling.
   const overridesPanelRef = useRef(null)
@@ -95,7 +111,40 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
       .catch(() => {})
       .finally(() => setLoadingBsOv(false))
   }
-  useEffect(() => { loadOverrides(); loadBsOverrides() }, [])
+  const loadCcCorrections = () => {
+    setLoadingCc(true)
+    currencyApi.list()
+      .then(r => r.ok ? r.json() : [])
+      .then(setCcCorrections)
+      .catch(() => {})
+      .finally(() => setLoadingCc(false))
+  }
+  useEffect(() => {
+    loadOverrides(); loadBsOverrides()
+    if (canManageCurrency) loadCcCorrections(); else setLoadingCc(false)
+  }, [canManageCurrency])
+
+  const submitCcCorrection = async (e) => {
+    e.preventDefault()
+    const { voucherNo, employeeNo, employeeName, correctCurrency, note } = ccForm
+    if (!voucherNo.trim() || !employeeNo.trim()) { setCcError('Voucher number and employee number are required.'); return }
+    setCcBusy(true); setCcError('')
+    try {
+      const r = await currencyApi.set(voucherNo.trim(), employeeNo.trim(), employeeName.trim(), correctCurrency, note.trim())
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Failed to save correction.') }
+      setCcForm({ voucherNo: '', employeeNo: '', employeeName: '', correctCurrency: 'ETB', note: '' })
+      loadCcCorrections(); onDataRefresh?.()
+    } catch (err) { setCcError(err.message) } finally { setCcBusy(false) }
+  }
+
+  const removeCcCorrection = async (voucherNo) => {
+    setCcBusy(true); setCcError('')
+    try {
+      const r = await currencyApi.remove(voucherNo)
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Failed to remove correction.') }
+      loadCcCorrections(); onDataRefresh?.()
+    } catch (err) { setCcError(err.message) } finally { setCcBusy(false) }
+  }
 
   const overrideByNo = useMemo(() => {
     const m = {}
@@ -238,17 +287,26 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
 
     filteredPayAll.forEach(r => {
       const vp = (r.monthTotals[effectiveMonth] || 0) + (r.pensionMonthTotals?.[effectiveMonth] || 0)
-      if (vp === 0) return
       const parent = resolveParent(r.buCode)
       const bu  = getBU(parent, r.buName)
       const sec = getSection(bu, r.sectionCode, r.sectionName)
       const jt  = getJobTitle(sec, r.jobTitle)
 
+      // "Now"/latest mode: Head Count uses r.isCountable, their CURRENT status.
+      // Historical month selected: r.isCountable is still CURRENT status, not status as of
+      // THAT month — someone who has since left is isCountable=false for every month of
+      // their employment, wrongly dropping them from headcount even in months they genuinely
+      // worked. vp !== 0 (actually paid that month) is a far better signal of "did this
+      // person exist that month", and already correctly excludes months before they were
+      // hired and months after they left (vp === 0 in both cases) — see HRPageReview.jsx's
+      // identical fix.
+      if (filterMonth === 'All' ? r.isCountable : vp !== 0) { bu.activeEmpSet.add(r.employeeNo); sec.activeEmpSet.add(r.employeeNo); jt.activeEmpSet.add(r.employeeNo) }
+      if (vp === 0) return
+
       bu.monthly += vp; sec.monthly += vp; jt.monthly += vp
       if (r.payrollSource === 'KIFIYA') { bu.kifiya += vp; sec.kifiya += vp; jt.kifiya += vp }
       else                              { bu.safee  += vp; sec.safee  += vp; jt.safee  += vp }
       bu.vcs.add(r.virtualCompany)
-      if (r.isCountable) { bu.activeEmpSet.add(r.employeeNo); sec.activeEmpSet.add(r.employeeNo); jt.activeEmpSet.add(r.employeeNo) }
 
       if (!jt.employees.has(r.employeeNo)) {
         jt.employees.set(r.employeeNo, {
@@ -265,7 +323,13 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
     })
 
     // Backstop with the live active roster — active employees with no payroll yet.
-    filteredRoster.forEach(r => {
+    // Skipped when Budget Source is filtered: the roster has no source field at all, so
+    // someone with no payroll row can't be attributed to Corporate/Programme — including
+    // them here would silently un-filter the headcount back to the company-wide total.
+    // Also skipped whenever an explicit Month/Year is selected: the roster is who's active
+    // RIGHT NOW, not who existed as of that historical month — without this, someone hired
+    // this month would wrongly show up (by name, with Head Count) in every earlier month too.
+    ;(filterSource === 'All' && filterMonth === 'All' ? filteredRoster : []).forEach(r => {
       const parent = resolveParent(r.buCode)
       const bu  = getBU(parent, r.buCode)
       const sec = getSection(bu, r.sectionCode, r.sectionName)
@@ -282,7 +346,10 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
 
     const rows = Object.values(buMap).map(bu => {
       const sections = Object.values(bu.sections).map(sec => {
-        const jobTitles = Object.values(sec.jobTitles).map(jt => ({
+        // A job title bucket is created the moment ANY row (in any month) touches it, so one
+        // with nobody in jt.employees for this effectiveMonth is a leftover from a different
+        // month — drop it rather than show an empty "0 headcount" row. See HRPageReview.jsx.
+        const jobTitles = Object.values(sec.jobTitles).filter(jt => jt.employees.size > 0).map(jt => ({
           jobTitle: jt.jobTitle,
           headcount: jt.activeEmpSet.size,
           monthly: Math.round(jt.monthly), kifiya: Math.round(jt.kifiya), safee: Math.round(jt.safee),
@@ -292,9 +359,11 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
           sectionCode: sec.sectionCode, sectionName: sec.sectionName, headcount: sec.activeEmpSet.size,
           monthly: Math.round(sec.monthly), kifiya: Math.round(sec.kifiya), safee: Math.round(sec.safee), jobTitles
         }
-      }).sort((a, b) => b.monthly - a.monthly || a.sectionName.localeCompare(b.sectionName))
+      }).filter(sec => sec.jobTitles.length > 0).sort((a, b) => b.monthly - a.monthly || a.sectionName.localeCompare(b.sectionName))
 
-      const buMonthEvo = (filterType === 'All' && filterVC === 'All') ? monthEvo?.byBU?.[bu.buCode] : null
+      // Bypassed when Budget Source is filtered too: monthEvo has no source dimension, so
+      // byBU[...].count is always the unfiltered company-wide figure for that BU.
+      const buMonthEvo = (filterType === 'All' && filterVC === 'All' && filterSource === 'All') ? monthEvo?.byBU?.[bu.buCode] : null
       const headcount = buMonthEvo ? buMonthEvo.count : bu.activeEmpSet.size
 
       return {
@@ -306,7 +375,7 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
     }).sort((a, b) => b.monthly - a.monthly || a.buName.localeCompare(b.buName))
 
     return { tableRows: rows }
-  }, [filteredPayAll, filteredRoster, effectiveMonth, deptDisplayNames, dimensionNames, monthEvo, filterType, filterVC])
+  }, [filteredPayAll, filteredRoster, effectiveMonth, filterMonth, deptDisplayNames, dimensionNames, monthEvo, filterType, filterVC, filterSource])
 
   const grandMonthly   = tableRows.reduce((s, r) => s + r.monthly, 0)
   const grandHeadcount = tableRows.reduce((s, r) => s + r.headcount, 0)
@@ -823,6 +892,92 @@ export default function DepartmentOverrides({ data, onDataRefresh }) {
           </div>
         )}
       </div>
+
+      {/* ── Payroll Currency Corrections — fixes a specific voucher's wrong currency tag ──
+           Gated behind canManageCurrency (see its definition above) — not part of the
+           regular Department/Budget Source override set everyone on this page gets. */}
+      {canManageCurrency && (
+      <div className="bg-white rounded-2xl border border-border shadow-card overflow-hidden">
+        <div className="px-5 pt-5 pb-3 border-b border-border">
+          <h3 className="text-sm font-bold text-navy">Payroll Currency Corrections {ccCorrections.length > 0 && `(${ccCorrections.length})`}</h3>
+          <p className="text-[10px] text-muted mt-0.5">
+            For when Business Central posts a payroll voucher with the wrong currency tag (e.g. an ETB payment mistakenly marked USD) and the
+            amount then gets multiplied by an exchange rate it shouldn't. Corrects how the dashboard reads that one voucher — doesn't change
+            Business Central's own record. Removing a correction reverts to whatever currency BC's voucher shows on the next sync.
+          </p>
+        </div>
+
+        {/* bg-bg, not a hardcoded light color — the labels below use text-muted, which
+            .dark-app (index.css) flips to white; a flat light background wouldn't follow it
+            there and they'd go near-invisible, same bug fixed on BusinessLinePL.jsx's Gross
+            profit row. bg-bg is remapped to dark navy by .dark-app, so it darkens with it. */}
+        <form onSubmit={submitCcCorrection} className="px-5 py-4 border-b border-border flex flex-wrap items-end gap-2.5 bg-bg">
+          <div className="flex flex-col gap-1">
+            <label className="text-[9px] font-bold uppercase tracking-wide text-muted">Voucher No</label>
+            <input value={ccForm.voucherNo} onChange={e => setCcForm(f => ({ ...f, voucherNo: e.target.value }))}
+              placeholder="PPV03541" className="text-[11px] rounded-lg px-2.5 py-1.5 bg-white text-navy border border-border" style={{ width: 120 }} />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[9px] font-bold uppercase tracking-wide text-muted">Employee No</label>
+            <input value={ccForm.employeeNo} onChange={e => setCcForm(f => ({ ...f, employeeNo: e.target.value }))}
+              placeholder="KFT1551" className="text-[11px] rounded-lg px-2.5 py-1.5 bg-white text-navy border border-border" style={{ width: 110 }} />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[9px] font-bold uppercase tracking-wide text-muted">Employee Name</label>
+            <input value={ccForm.employeeName} onChange={e => setCcForm(f => ({ ...f, employeeName: e.target.value }))}
+              placeholder="Optional" className="text-[11px] rounded-lg px-2.5 py-1.5 bg-white text-navy border border-border" style={{ width: 160 }} />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[9px] font-bold uppercase tracking-wide text-muted">Correct Currency</label>
+            <select value={ccForm.correctCurrency} onChange={e => setCcForm(f => ({ ...f, correctCurrency: e.target.value }))}
+              className="text-[11px] rounded-lg px-2.5 py-1.5 bg-white text-navy border border-border" style={{ width: 90 }}>
+              <option value="ETB">ETB</option>
+              <option value="USD">USD</option>
+            </select>
+          </div>
+          <div className="flex flex-col gap-1 flex-1" style={{ minWidth: 180 }}>
+            <label className="text-[9px] font-bold uppercase tracking-wide text-muted">Note (optional)</label>
+            <input value={ccForm.note} onChange={e => setCcForm(f => ({ ...f, note: e.target.value }))}
+              placeholder="Why this voucher's tag is wrong" className="text-[11px] rounded-lg px-2.5 py-1.5 bg-white text-navy border border-border w-full" />
+          </div>
+          <button type="submit" disabled={ccBusy} className="text-[11px] font-bold px-3.5 py-1.5 rounded-lg text-white disabled:opacity-40" style={{ background: ORANGE }}>
+            Add Correction
+          </button>
+          {ccError && <p className="text-[11px] font-bold w-full" style={{ color: RED }}>{ccError}</p>}
+        </form>
+
+        {loadingCc ? (
+          <p className="text-xs px-5 py-4 text-muted">Loading…</p>
+        ) : ccCorrections.length === 0 ? (
+          <p className="text-xs px-5 py-4 text-muted">No currency corrections set — every voucher is showing whichever currency Business Central reports.</p>
+        ) : (
+          <div className="divide-y divide-border">
+            {ccCorrections.map(c => (
+              <div key={c.voucher_no} className="px-5 py-3 flex items-center gap-3 flex-wrap">
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-bold truncate text-navy">
+                    {c.voucher_no} <span className="font-normal text-muted">· {c.employee_name || c.employee_no} ({c.employee_no})</span>
+                  </p>
+                  <p className="text-[10px] mt-0.5 text-muted">
+                    Forced to <span style={{ color: ORANGE, fontWeight: 700 }}>{c.correct_currency}</span>
+                    {c.note && <> — {c.note}</>}
+                  </p>
+                  <p className="text-[10px] mt-0.5 text-muted">by {c.created_by || 'unknown'} · {new Date(c.created_at + 'Z').toLocaleString()}</p>
+                </div>
+                <button
+                  onClick={() => removeCcCorrection(c.voucher_no)}
+                  disabled={ccBusy}
+                  className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border transition-colors disabled:opacity-40"
+                  style={{ color: RED }}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      )}
     </div>
   )
 }

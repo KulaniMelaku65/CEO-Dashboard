@@ -125,9 +125,38 @@ export default function PeopleHRSummary({ data }) {
     ? (filterBU === 'All' ? monthEvo : monthEvo.byBU?.[filterBU] || null)
     : null
 
-  const totalEmployees = monthEvoScope ? monthEvoScope.count : activeEmployees.length
-  const maleCount   = monthEvoScope ? (monthEvoScope.male   || 0) : activeEmployees.filter(e => e.gender === 'Male').length
-  const femaleCount = monthEvoScope ? (monthEvoScope.female || 0) : activeEmployees.filter(e => e.gender === 'Female').length
+  // When a historical month is selected but Type/VC/Source narrows things beyond what
+  // monthEvoScope can answer (byBU/byType has no Type/VC/Source split), activeEmployees
+  // falls back to the LIVE "now" roster — ignoring filterMonth entirely, so every month
+  // showed today's count (e.g. always 48 Individual Consultants, regardless of which
+  // month was picked) while HR Analysis correctly recomputed per month (e.g. 46 for
+  // July). Build the same point-in-time population payroll-side instead — employees
+  // actually paid that month (employeePayroll rows now carry gender too, sourced from
+  // GetEmployee's full roster rather than the current-only headcount table, so it covers
+  // departed employees for whichever past month they were still around) — and reuse it
+  // for both totalEmployees and the Male/Female split below, so all three agree with
+  // HR Analysis's own totalHeadcount fallback.
+  const countableThisMonth = filterMonth !== 'All'
+    ? (() => {
+        const map = new Map()
+        filteredPayroll.forEach(r => {
+          const vp = (r.monthTotals[effectiveMonth] || 0) + (r.pensionMonthTotals?.[effectiveMonth] || 0)
+          if (vp === 0) return
+          if (!map.has(r.employeeNo)) map.set(r.employeeNo, r.gender || 'Unknown')
+        })
+        return map
+      })()
+    : null
+  const totalEmployees = monthEvoScope ? monthEvoScope.count
+    : countableThisMonth ? countableThisMonth.size
+    : activeEmployees.length
+  const countableGenders = countableThisMonth ? [...countableThisMonth.values()] : null
+  const maleCount   = monthEvoScope ? (monthEvoScope.male   || 0)
+    : countableGenders ? countableGenders.filter(g => g === 'Male').length
+    : activeEmployees.filter(e => e.gender === 'Male').length
+  const femaleCount = monthEvoScope ? (monthEvoScope.female || 0)
+    : countableGenders ? countableGenders.filter(g => g === 'Female').length
+    : activeEmployees.filter(e => e.gender === 'Female').length
   const malePct   = totalEmployees ? Math.round((maleCount   / totalEmployees) * 100) : 0
   const femalePct = totalEmployees ? Math.round((femaleCount / totalEmployees) * 100) : 0
 
@@ -237,8 +266,13 @@ export default function PeopleHRSummary({ data }) {
 
   // ── Based In (region) + HQ/Field split — built from activeEmployees so these also
   // narrow with every active filter (BU/Type/VC/Source), not just the company-wide
-  // total. No historical reconstruction exists for location, so this is always the
-  // live/current picture regardless of Month/Year filter (same limitation as before).
+  // total. Unlike gender (now reconstructable via GetEmployee's full roster, see
+  // Male/Female above), location has NO historical source at all: BC's Employee_Location
+  // field only exists on KFT_Employee_Headcount, which is current-only, and
+  // KFT_Employment_History (the one true historical source) carries no location dimension
+  // whatsoever. So this stays a live/current-only figure — the HQ/Field KPI cells below
+  // show "—" for an explicit historical month instead of silently showing today's numbers
+  // under a misleading month label.
   const byLocation = (() => {
     const counts = {}
     activeEmployees.forEach(e => {
@@ -259,10 +293,17 @@ export default function PeopleHRSummary({ data }) {
       .map(([country, count]) => ({ country, count }))
       .sort((a, b) => b.count - a.count)
   })()
+  // BC's Employee_Location is blank for a meaningful share of employees (contractors in
+  // particular rarely have an office assigned) — those employees still count toward
+  // "Employees Number"/Male/Female above, so without this third bucket HQ + Field would
+  // silently fall short of the total with no visible explanation. Track them explicitly
+  // instead of just dropping them, and surface the count below (sub on the HQ/Field cells)
+  // so the numbers reconcile rather than looking like a bug.
   const hqField = activeEmployees.reduce((acc, e) => {
     if (e.region) { if (e.isHQ) acc.hq++; else acc.field++ }
+    else acc.unspecified++
     return acc
-  }, { hq: 0, field: 0 })
+  }, { hq: 0, field: 0, unspecified: 0 })
 
   // ── Budget Source — cost split by payroll source (Corporate vs Programme) ──
   const budgetLine = [
@@ -312,8 +353,10 @@ export default function PeopleHRSummary({ data }) {
               <div><p className="text-white font-extrabold text-xl leading-none">{femalePct}%</p><p className="text-[9px] mt-1" style={{ color: AXIS }}>Female</p></div>
             </div>
           </Cell1>
-          <Cell1 label="Employees In HQ" value={fmtN(hqField.hq)} />
-          <Cell1 label="Employees in Field" value={fmtN(hqField.field)} />
+          <Cell1 label="Employees In HQ" value={filterMonth !== 'All' ? '—' : fmtN(hqField.hq)}
+            sub={filterMonth !== 'All' ? 'No historical location data' : (hqField.unspecified > 0 ? `+${fmtN(hqField.unspecified)} no location on file` : null)} />
+          <Cell1 label="Employees in Field" value={filterMonth !== 'All' ? '—' : fmtN(hqField.field)}
+            sub={filterMonth !== 'All' ? 'No historical location data' : (hqField.unspecified > 0 ? `HQ + Field + unspecified = ${fmtN(totalEmployees)}` : null)} />
         </div>
 
         {/* ── Row 2: Employment Type table + Turnover + BU charts ── */}

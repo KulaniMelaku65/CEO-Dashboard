@@ -116,6 +116,11 @@ function sumRange(rows, k, af = 'accountNo', amf = 'amount') {
 /** Build dashboard JSON for a given date (YYYY-MM-DD). Pass { bypassCache: false } to reuse
  *  the last fetch's BC rows instead of re-querying — see cachedBc() above. */
 async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
+  // Coarse timing, left in permanently (negligible overhead) — used to confirm where an
+  // override-triggered "fast" rebuild's remaining time actually goes. Profiled: with the
+  // BC/Superset/Procurement cache warm, PAYROLL ≈ TOTAL (the payroll block's own in-process
+  // row processing, not network I/O, is the bottleneck) — see its own marker below.
+  console.time('[profile] TOTAL');
   const today = new Date().toISOString().slice(0, 10);
   const IS_HISTORICAL = targetDate !== today;
 
@@ -271,6 +276,11 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   // Balance Sheet account sets, resolved from the real M-BALANCE schedule below.
   // Stay null (→ CONFIG.ranges fallback further down) if the schedule can't be reached.
   let BS_FIXED = null, BS_CURRENT = null, BS_LIAB = null, BS_EQUITY = null;
+  // Equity's own sub-rows (Paid up Capital, Legal Reserves, Other Reserves, Retained
+  // Earnings), kept separate from the flattened BS_EQUITY set above — see where this is
+  // populated below for why the Equity section display needs these instead of the usual
+  // per-account-subcategory grouping every other Balance Sheet section uses.
+  let BS_EQUITY_ROWS = null;
 
   if (bcAvail) {
     try {
@@ -515,6 +525,37 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
           if (fixed.size && current.size && liab.size && equity.size) {
             BS_FIXED = fixed; BS_CURRENT = current; BS_LIAB = liab; BS_EQUITY = equity;
             console.log(`  M-BALANCE: Fixed=${fixed.size} accts, Current=${current.size} accts, Liab=${liab.size} accts, Equity=${equity.size} accts`);
+
+            // Keep F0062's own child rows separate (Paid up Capital / Legal Reserves /
+            // Other Reserves / Retained Earnings) rather than flattening them all into one
+            // set like `equity` above. Retained Earnings' own Totaling is "4040|2995|5000..9999"
+            // — BC computes it as prior retained earnings PLUS the entire P&L (current-year
+            // earnings not yet closed to equity), which is correct for the schedule's total
+            // but means the generic per-CoA-subcategory grouping every other Balance Sheet
+            // section uses would explode that into 20+ individual revenue/expense line items
+            // under "Equity". Grouping by the schedule's own 4 sub-rows instead collapses all
+            // of Retained Earnings' accounts (4040, 2995, the whole P&L range) into that one
+            // "Retained Earnings" line, matching what M-BALANCE itself actually presents.
+            const f0062 = bsByRowNo['F0062'];
+            if (f0062 && f0062.TotalingType !== 'Posting Accounts') {
+              const equityRows = [];
+              const pushEquityRow = (rowNo) => {
+                const row = bsByRowNo[rowNo];
+                const accts = resolveBsRow(rowNo);
+                if (row && accts.size > 0)
+                  equityRows.push({ label: (row.Description || rowNo).replace(/^\d+\s*[-.\s]+/, '').trim(), accounts: accts });
+              };
+              (f0062.Totaling || '').split('+').map(s => s.trim()).filter(Boolean).forEach(term => {
+                const rangeM = term.match(/^([A-Za-z]\d+)\.\.([A-Za-z]\d+)$/);
+                if (rangeM) {
+                  const i0 = bsIdxByRowNo[rangeM[1]], i1 = bsIdxByRowNo[rangeM[2]];
+                  if (i0 != null && i1 != null) for (let i = i0; i <= i1; i++) pushEquityRow(bsRowsSched[i].RowNo);
+                } else {
+                  pushEquityRow(term);
+                }
+              });
+              if (equityRows.length) BS_EQUITY_ROWS = equityRows;
+            }
           }
         }
       } catch (e) {
@@ -1286,7 +1327,10 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   const inv = invAcctSet ? Gset(invAcctSet) : G('inventory');
   const cl  = Math.abs(clAcctSet ? Gset(clAcctSet) : G('currentLiab'));
   const liab = Math.abs(BS_LIAB   ? Gset(BS_LIAB)   : G('totalLiabilities'));
-  const eq   = Math.abs(BS_EQUITY ? Gset(BS_EQUITY) : G('equity'));
+  // Equity, unlike every other Balance Sheet section above, has no CONFIG.ranges fallback —
+  // only ever shows the real M-BALANCE schedule's figure (0 if that schedule couldn't be
+  // resolved this run), never the crude account-range approximation.
+  const eq   = BS_EQUITY ? Math.abs(Gset(BS_EQUITY)) : 0;
 
   // Balance Sheet — sub-category-grouped account rows for each BS section.
   // Assets are positive (DR normal), liabilities and equity are negated (CR stored).
@@ -1312,6 +1356,23 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     return { rows, total };
   };
 
+  // Same shape as bsSectionRaw, but one row per *schedule* row rather than one row per CoA
+  // subcategory — see BS_EQUITY_ROWS' own comment above for why Equity specifically needs
+  // this (Retained Earnings' accounts span the entire P&L range, which bsSectionRaw would
+  // otherwise explode into 20+ individual revenue/expense line items).
+  const bsSectionByRows = (equityRows, negate = false) => {
+    const rows = equityRows
+      .map(r => ({
+        name: r.label,
+        balance: Math.round(bsRows
+          .filter(x => r.accounts.has(String(x.accountNo)))
+          .reduce((s, x) => s + num(x.balance) * (negate ? -1 : 1), 0))
+      }))
+      .filter(r => r.balance !== 0);
+    const total = rows.reduce((s, x) => s + x.balance, 0);
+    return { rows, total };
+  };
+
   const rangeSet = ([lo, hi]) => new Set(bsRows.map(x => String(x.accountNo)).filter(a => inRange(a, [lo, hi])));
 
   const nca = BS_FIXED ? Gset(BS_FIXED) : G('nonCurrentAssets');
@@ -1322,7 +1383,11 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   const caSection  = bsSectionRaw(BS_CURRENT || rangeSet(CONFIG.ranges.currentAssets));
   const clSection  = bsSectionRaw(clAcctSet  || rangeSet(CONFIG.ranges.currentLiab),    true);
   const nclSection = bsSectionRaw(nclAcctSet || rangeSet(CONFIG.ranges.nonCurrentLiab), true);
-  const eqSection  = bsSectionRaw(BS_EQUITY  || rangeSet(CONFIG.ranges.equity),         true);
+  // Same no-fallback rule as `eq` above — empty rather than rangeSet(...) when BS_EQUITY
+  // is unresolved, so the detail page shows no rows rather than the range approximation's
+  // account list. Grouped by the schedule's own 4 sub-rows (BS_EQUITY_ROWS) rather than
+  // bsSectionRaw's per-CoA-subcategory grouping — see BS_EQUITY_ROWS' own comment.
+  const eqSection  = BS_EQUITY_ROWS ? bsSectionByRows(BS_EQUITY_ROWS, true) : { rows: [], total: 0 };
 
   const balanceSheet = {
     asOf: targetDate,
@@ -1491,6 +1556,24 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   employees = employees.filter(e => !KNOWN_VENDOR_IDS.has(e.no));
   empHist   = empHist.filter(e => !KNOWN_VENDOR_IDS.has(e.employeeNo));
 
+  // GetEmployee returns one row per job-title MOVEMENT event (promotion/transfer), not one
+  // row per employee — every core field (status, department, gender, employmentDate, ...)
+  // is identical across an employee's rows, only the movement* fields and AuxiliaryIndex5
+  // (that movement's own sequence number) differ. 1,707 unique employee numbers currently
+  // span 2,350 rows here. Anything that iterates `employees` without deduplicating first
+  // double/triple-counts whoever has a recorded movement — this is what inflated past
+  // months in headcountEvolution's reconstruction below (e.g. a historical month showing
+  // MORE headcount than the live "now" count, which should be structurally impossible).
+  // Keep the highest AuxiliaryIndex5 (most recent movement) per employee number.
+  {
+    const latestByNo = new Map();
+    employees.forEach(e => {
+      const prev = latestByNo.get(e.no);
+      if (!prev || num(e.AuxiliaryIndex5) >= num(prev.AuxiliaryIndex5)) latestByNo.set(e.no, e);
+    });
+    employees = [...latestByNo.values()];
+  }
+
   // KFT_Employee_Headcount now exposes an explicit 'employeeNo' column (Employee."No.").
   // When BC returns the explicit column, AuxiliaryIndex1 (the legacy system-column alias
   // for the root dataitem's primary key) may no longer be populated. Backfill it so all
@@ -1516,6 +1599,15 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   const budgetSourceOverrides = {};
   db.prepare('SELECT employee_no, budget_source FROM budget_source_overrides').all()
     .forEach(r => { budgetSourceOverrides[r.employee_no] = r.budget_source; });
+
+  // Per-voucher currency corrections (see db.js's payroll_currency_corrections) — keyed by
+  // voucher number, consulted in the payroll currency-conversion logic further down
+  // (both the Direct Pay and Consultant Payroll blocks) to override a specific voucher's
+  // wrong CurrencyCode tag without waiting on a Business Central fix that may never touch
+  // that original voucher record.
+  const currencyCorrections = {};
+  db.prepare('SELECT voucher_no, correct_currency FROM payroll_currency_corrections').all()
+    .forEach(r => { currencyCorrections[r.voucher_no] = r.correct_currency; });
 
   // Persist every employee's job title (KFT_Employee_Headcount now covers Active and
   // Inactive/Terminated/New — its BC-side active-only filter was removed). A minority of
@@ -2212,6 +2304,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       .filter(r => r.employeeNo)
   };
 
+  console.time('[profile] PAYROLL');
   // Payroll cost — standard (KIFIYA) + programme (SAFEE)
   // AL Query has no UNION, so we fetch both and merge here.
   let employeeCost = { byVirtualCompany: [], byDeptAndSource: [], monthly: [] };
@@ -2238,6 +2331,33 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
 
     const payrollStart = new Date(CONFIG.PAYROLL_START);
     const targetEnd    = new Date(targetDate + 'T23:59:59');
+
+    // Memoized payroll-period parsing — `payrollPeriod` only ever takes one of ~22 distinct
+    // "YYYY-MM-01" values across the whole dataset (one per calendar month in range), but
+    // this block re-parses it with `new Date(...)` (and often `toLocaleDateString(...)` too)
+    // independently in well over a dozen separate per-row passes below — tens of thousands
+    // of redundant Date constructions for only ~22 unique inputs. Cache by the exact string
+    // so every pass after this point shares one parse per distinct period instead.
+    // `valid` is purely informational for call sites that check it (matching their original
+    // `isNaN(d.getTime())` guard) — every field is always computed the same way `new
+    // Date(...).getFullYear()` etc. would for ANY input, valid or not, so a call site that
+    // never guarded validity in the first place (there's at least one below) still gets the
+    // exact same NaN/"Invalid Date" values it always did, not a behavior change.
+    const _periodInfoCache = new Map();
+    const periodInfo = (payrollPeriod) => {
+      if (_periodInfoCache.has(payrollPeriod)) return _periodInfoCache.get(payrollPeriod);
+      const d = new Date(payrollPeriod);
+      const info = {
+        valid: !isNaN(d.getTime()),
+        time: d.getTime(),
+        year: d.getFullYear(),
+        month: d.getMonth(), // 0-indexed, matches Date#getMonth()
+        mthKey: d.getFullYear() * 100 + (d.getMonth() + 1),
+        mthLbl: d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })
+      };
+      _periodInfoCache.set(payrollPeriod, info);
+      return info;
+    };
 
     console.log(`  Payroll raw: KFT_Payroll_Cost=${stdPay.length} rows, KFT_Prog_Payroll_Cost=${progPay.length} rows, KFT_Consultant_Payroll_Cost=${consPay.length} rows`);
     if (stdPay.length === 0 && progPay.length === 0 && consPay.length === 0)
@@ -2371,9 +2491,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const _stdPayEmpMonths = new Set();
     stdPay.forEach(r => {
       if (!r.employeeNo || !r.payrollPeriod) return;
-      const d = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      _stdPayEmpMonths.add(`${r.employeeNo}|${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return;
+      _stdPayEmpMonths.add(`${r.employeeNo}|${pi.year}-${String(pi.month + 1).padStart(2, '0')}`);
     });
 
     const directPay = (rawDirectPay || [])
@@ -2440,7 +2560,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
         if (_stdPayEmpMonths.has(monthKey)) return null;
 
         // ── Currency conversion ────────────────────────────────────
-        const currency = (r.currencyCode || '').trim().toUpperCase();
+        // A manual correction (currencyCorrections) wins over the voucher's own tag — see
+        // db.js's payroll_currency_corrections for why BC's own record can still be wrong.
+        const currency = (currencyCorrections[r.voucherNo] || r.currencyCode || '').trim().toUpperCase();
         const isForeign = currency !== '' && currency !== 'ETB';
         const rate      = Number(r.exchangeRate) || 1;
         const rawAmt    = Number(r.totalPaymentAmount) || 0;
@@ -2479,7 +2601,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
           ? `${periodMatch[2]}-${String(periodMatch[1]).padStart(2, '0')}-01`
           : r.PayPeriod || null;
 
-        const currency = (r.CurrencyCode || '').trim().toUpperCase();
+        // A manual correction (currencyCorrections) wins over the voucher's own tag — see
+        // db.js's payroll_currency_corrections for why BC's own record can still be wrong.
+        const currency = (currencyCorrections[r.IndividualVoucherNo] || r.CurrencyCode || '').trim().toUpperCase();
         let   rate      = Number(r.ExchangeRate) || 0;
         let   isForeign = currency !== '' && currency !== 'ETB';
 
@@ -2524,8 +2648,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       const st = (r.payrollStatus || '').toLowerCase();
       if (st === 'open' || st === 'pending approval') return false;
       if (!r.payrollPeriod) return true;
-      const d = new Date(r.payrollPeriod);
-      return d >= payrollStart && d <= targetEnd;
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return false; // matches the old NaN-comparison-is-always-false behavior
+      return pi.time >= payrollStart.getTime() && pi.time <= targetEnd.getTime();
     });
     if (allPay.length === 0 && (stdPay.length + progPay.length + consPay.length + directPay.length) > 0)
       console.warn(`  WARNING: payroll rows fetched but all filtered out — check BC_PAYROLL_START (${CONFIG.PAYROLL_START}) and status values`);
@@ -2535,10 +2660,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const pensionByEmpMonth = {};
     [...stdPay, ...progPay].forEach(r => {
       if (!r.payrollPeriod || !r.employeeNo || !r.totalEarning) return;
-      const d = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const mthLbl = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-      const key = `${r.employeeNo}|${mthLbl}`;
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return;
+      const key = `${r.employeeNo}|${pi.mthLbl}`;
       pensionByEmpMonth[key] = (pensionByEmpMonth[key] || 0) + Math.abs(Number(r.totalEarning)) * 0.11;
     });
 
@@ -2567,10 +2691,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       .map(r => budgetSourceOverrides[r.employeeNo] ? { ...r, _ptSource: budgetSourceOverrides[r.employeeNo] } : r)
       .forEach(r => {
       if (!r.payrollPeriod || !r.employeeNo) return;
-      const d = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const mthLbl = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-      const key    = `${r.employeeNo}|${mthLbl}`;
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return;
+      const key    = `${r.employeeNo}|${pi.mthLbl}`;
       const empAmt = Math.abs(Number(r.employerAmount || 0));
       if (empAmt > 0) {
         if (r._ptSource === 'KIFIYA') ptKifiyaEmployerByEmpMonth[key] = (ptKifiyaEmployerByEmpMonth[key] || 0) + empAmt;
@@ -2640,16 +2763,16 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       // Fallback: approximate employer pension as 11% of Total Earning
       stdPay.forEach(r => {
         if (!r.payrollPeriod || !r.totalEarning) return;
-        const d = new Date(r.payrollPeriod);
-        if (isNaN(d.getTime())) return;
-        _addPensionDim(r.employeeNo, d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+        const pi = periodInfo(r.payrollPeriod);
+        if (!pi.valid) return;
+        _addPensionDim(r.employeeNo, pi.mthLbl,
           Math.abs(Number(r.totalEarning)) * 0.11, 'KIFIYA', r.virtualCompany, r.businessUnitDept);
       });
       progPay.forEach(r => {
         if (!r.payrollPeriod || !r.totalEarning) return;
-        const d = new Date(r.payrollPeriod);
-        if (isNaN(d.getTime())) return;
-        _addPensionDim(r.employeeNo, d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+        const pi = periodInfo(r.payrollPeriod);
+        if (!pi.valid) return;
+        _addPensionDim(r.employeeNo, pi.mthLbl,
           Math.abs(Number(r.totalEarning)) * 0.11, 'SAFEE', r.virtualCompany, r.businessUnitDept);
       });
     }
@@ -2807,9 +2930,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const typeMap = {};  // key → { key, label, standard, programme, consultant }
     allPay.forEach(r => {
       if (!r.payrollPeriod) return;
-      const d     = new Date(r.payrollPeriod);
-      const key   = d.getFullYear() * 100 + (d.getMonth() + 1);
-      const label = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthKey: key, mthLbl: label } = periodInfo(r.payrollPeriod);
       if (!mthMap[key])  mthMap[key]  = { key, label, total: 0 };
       if (!typeMap[key]) typeMap[key] = { key, label, standard: 0, programme: 0, consultant: 0 };
       const amt = num(r.totalEarning);
@@ -2861,9 +2982,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const rawMthBySource = {};
     allPay.forEach(r => {
       if (!r.payrollPeriod) return;
-      const d = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const k = d.getFullYear() * 100 + (d.getMonth() + 1);
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return;
+      const k = pi.mthKey;
       if (!rawMthBySource[k]) rawMthBySource[k] = { standard: 0, programme: 0 };
       if (r.payrollSource === 'KIFIYA') rawMthBySource[k].standard  += num(r.totalEarning);
       else if (r._isProgPay)            rawMthBySource[k].programme += num(r.totalEarning);
@@ -2882,9 +3003,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       const dept    = r.businessUnitDept || 'Unknown';
       const empKey  = r.employeeNo || 'Unknown';
       const name    = [r.firstName, r.lastName].filter(Boolean).join(' ').trim() || empKey;
-      const d       = new Date(r.payrollPeriod);
-      const mthKey  = d.getFullYear() * 100 + (d.getMonth() + 1);
-      const mthLbl  = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthKey, mthLbl } = periodInfo(r.payrollPeriod);
       const earning = num(r.totalEarning);
 
       if (!drillMap[dept]) drillMap[dept] = {
@@ -2911,9 +3030,8 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const mthKeyLblMap = {};
     allPay.forEach(r => {
       if (!r.payrollPeriod) return;
-      const d = new Date(r.payrollPeriod);
-      const k = d.getFullYear() * 100 + (d.getMonth() + 1);
-      mthKeyLblMap[k] = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthKey: k, mthLbl } = periodInfo(r.payrollPeriod);
+      mthKeyLblMap[k] = mthLbl;
     });
     const payrollMonths = Object.entries(mthKeyLblMap)
       .sort(([a], [b]) => Number(a) - Number(b))
@@ -2928,10 +3046,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       if (!r.payrollPeriod) return;
       const st = (r.payrollStatus || '').toLowerCase();
       if (st === 'open' || st === 'pending approval') return;
-      const d = new Date(r.payrollPeriod);
-      if (isNaN(d.getTime())) return;
-      const k = d.getFullYear() * 100 + (d.getMonth() + 1);
-      stdMthKeyLblMap[k] = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const pi = periodInfo(r.payrollPeriod);
+      if (!pi.valid) return;
+      stdMthKeyLblMap[pi.mthKey] = pi.mthLbl;
     });
     const stdPayrollMonths = Object.entries(stdMthKeyLblMap)
       .sort(([a], [b]) => Number(a) - Number(b))
@@ -2963,8 +3080,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       const sectionName = dimensionNames[sectionCode] || sectionCode;
       const empKey  = r.employeeNo || 'Unknown';
       const name    = [r.firstName, r.lastName].filter(Boolean).join(' ').trim() || empKey;
-      const d       = new Date(r.payrollPeriod);
-      const mthLbl  = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthLbl } = periodInfo(r.payrollPeriod);
       const earning = num(r.totalEarning);
 
       if (!buDrillMap[buCode]) buDrillMap[buCode] = { buCode, buName, sections: {}, monthTotals: {}, total: 0 };
@@ -3028,8 +3144,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       const jobTitle = (r.jobTitle || '').trim() || 'Unknown';
       const empKey   = r.employeeNo || 'Unknown';
       const name     = [r.firstName, r.lastName].filter(Boolean).join(' ').trim() || empKey;
-      const d        = new Date(r.payrollPeriod);
-      const mthLbl   = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthLbl } = periodInfo(r.payrollPeriod);
       const earning  = num(r.totalEarning);
       if (!jobDrillMap[jobTitle]) jobDrillMap[jobTitle] = { jobTitle, employees: {}, monthTotals: {}, total: 0 };
       const jd = jobDrillMap[jobTitle];
@@ -3134,8 +3249,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
         : empNoToJobTitle[empKey] || historicalJobTitleByNo[empKey] || 'Unknown';
       const src     = r.payrollSource || 'KIFIYA';
       const vc      = ((hc && hc.vc !== 'Unknown') ? hc.vc : (r.virtualCompany || 'Unknown')).trim();
-      const d       = new Date(r.payrollPeriod);
-      const mthLbl  = d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+      const { mthLbl } = periodInfo(r.payrollPeriod);
       const earning = num(r.totalEarning);
       // IC rows get a distinct key suffix so their amounts are never merged with a same-employee
       // progPay record that has a different type — both progPay and consPay use payrollSource SAFEE,
@@ -3147,9 +3261,14 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       // (always-shown) cost row itself. Computed here since gender isn't part of this
       // payroll-derived record, so completeness can only be resolved with the backend's
       // headcount-sourced completeEmpNoSet.
+      // genderByEmpNo is sourced from GetEmployee's full roster (not filtered to active-only),
+      // so it covers departed employees too — unlike KFT_Employee_Headcount, which is
+      // current-only and can't answer gender for a historical month at all (see PeopleHRSummary.jsx's
+      // Male/Female fix, which needs this for the same reason totalEmployees needed isCountable).
+      const gender  = cleanGender(genderByEmpNo[empKey]) || 'Unknown';
       if (!empPayMap[key]) empPayMap[key] = {
         employeeNo: empKey, name, buCode, buName, sectionCode: sc, sectionName, jobTitle,
-        payrollSource: src, virtualCompany: vc, employeeType: et, employeeStatus: status,
+        payrollSource: src, virtualCompany: vc, employeeType: et, employeeStatus: status, gender,
         isCountable: isActiveStatus(status, empKey),
         monthTotals: {}, pensionMonthTotals: {}, total: 0, pensionTotal: 0
       };
@@ -3230,6 +3349,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     };
 
     console.log(`  Payroll cost: ${allPay.length} rows, ${Object.keys(drillMap).length} depts, ${payrollMonths.length} months`);
+    console.timeEnd('[profile] PAYROLL');
   } catch (e) {
     console.warn('  Payroll cost fetch failed:', e.message);
   }
@@ -3675,6 +3795,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     }
   }
 
+  console.timeEnd('[profile] TOTAL');
   return {
     asOf: new Date(targetDate + 'T12:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
     budgetActual,
