@@ -273,9 +273,14 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   let MGT_OPEX_I18 = new Set(), MGT_OPEX_CATEGORIES_I18 = [];
   let MGT_FIN_I18 = new Set();
 
-  // Balance Sheet account sets, resolved from the real M-BALANCE schedule below.
+  // Balance Sheet account sets, resolved from the real SOFP-KFT schedule below.
   // Stay null (→ CONFIG.ranges fallback further down) if the schedule can't be reached.
   let BS_FIXED = null, BS_CURRENT = null, BS_LIAB = null, BS_EQUITY = null;
+  // Current vs Non-Current Liabilities, straight from the schedule's own F0054/F0036 rows
+  // (SOFP-KFT splits these explicitly, unlike the old M-BALANCE where Long Term Liabilities
+  // was a dead stub) — see where these are populated below for why intersecting BS_LIAB
+  // with CONFIG.ranges.currentLiab/nonCurrentLiab is no longer the right approach.
+  let BS_CURRENT_LIAB = null, BS_NONCURRENT_LIAB = null;
   // Equity's own sub-rows (Paid up Capital, Legal Reserves, Other Reserves, Retained
   // Earnings), kept separate from the flattened BS_EQUITY set above — see where this is
   // populated below for why the Equity section display needs these instead of the usual
@@ -467,21 +472,30 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
 
       console.log(`  FS-IFRS 18: Rev=${MGT_REV_I18.size} accts, COS=${MGT_COS_I18.size} accts, Sal=${MGT_SAL_I18.size} accts, OPEX=${MGT_OPEX_I18.size} accts`);
 
-      // ── Balance Sheet (M-BALANCE) — resolve the real schedule into account sets ──
+      // ── Balance Sheet (SOFP-KFT) — resolve the real schedule into account sets ──
       // This is the same schedule Report 151 "Balance Sheet" runs via
-      // GeneralLedgerSetup."Acc. Sched. for Balance Sheet" (confirmed = M-BALANCE).
+      // GeneralLedgerSetup."Acc. Sched. for Balance Sheet" (originally M-BALANCE, renamed
+      // to SOFP-KFT in BC — same row structure, confirmed live).
       try {
-        const bsRowsSched = (bsLines || []).filter(r => r.ScheduleName === 'M-BALANCE');
+        // BC renamed this schedule from 'M-BALANCE' to 'SOFP-KFT' (confirmed live — the old
+        // name now returns 0 rows). Row numbering/formulas are otherwise identical (F0018,
+        // F0031, F0062, P0057-P0061), except Liabilities: see the F0054/F0055 note below.
+        const bsRowsSched = (bsLines || []).filter(r => r.ScheduleName === 'SOFP-KFT');
         if (bsRowsSched.length) {
           const bsIdxByRowNo = {}, bsByRowNo = {};
           bsRowsSched.forEach((r, i) => { bsIdxByRowNo[r.RowNo] = i; bsByRowNo[r.RowNo] = r; });
 
           // A Posting-Accounts row's Totaling is an account filter: "lo..hi" ranges,
           // single account numbers, or "|"-separated alternatives of either
-          // (e.g. "4030|4041", "4040|2995|5000..9999").
+          // (e.g. "4030|4041", "4040|2995|5000..9999"). SOFP-KFT's P0038 "Trade Creditors"
+          // has a stray trailing comma in its live Totaling value ("3111..3116,") — BC data
+          // entry quirk, not a different syntax — so commas are treated as another
+          // alternative-separator alongside "|" rather than being left to break the "lo..hi"
+          // regex match and silently drop the whole row (this one is ETB 307.6M, by far the
+          // largest current-liability line — confirmed missing via a direct GL balance check).
           const parseAcctTotaling = totaling => {
             const result = new Set();
-            (totaling || '').replace(/[()]/g, '').split('|').map(s => s.trim()).filter(Boolean).forEach(tok => {
+            (totaling || '').replace(/[()]/g, '').split(/[|,]/).map(s => s.trim()).filter(Boolean).forEach(tok => {
               const m = tok.match(/^(\d+)\.\.(\d+)$/);
               if (m) {
                 const lo = Number(m[1]), hi = Number(m[2]);
@@ -516,15 +530,24 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
           };
 
           // F0018 Total Fixed Assets, F0031 Total Current Assets, F0062 Total Equity.
-          // Liabilities: F0036 ("=P0034..P0035") is a dead/orphaned "Long Term Liabilities"
-          // stub with no accounts in the live schedule — always empty. F0054
-          // ("=P0037..P0053") is the real 16-account liabilities total; use that instead.
+          // Liabilities: in SOFP-KFT (unlike the old M-BALANCE, where the equivalent Long
+          // Term Liabilities row was a dead/orphaned stub with no accounts), F0036 "Total
+          // Long Term Liabilities" now has real accounts (3701..3749), and F0054 is only
+          // "Total Short Term Liabilities" — using F0054 alone would silently drop the
+          // long-term portion. F0055 ("=F0036+F0054") is the schedule's own real "Total
+          // Liabilities" row; use that instead.
           const fixed = resolveBsRow('F0018'), current = resolveBsRow('F0031');
-          const liab  = resolveBsRow('F0054'), equity  = resolveBsRow('F0062');
+          const liab  = resolveBsRow('F0055'), equity  = resolveBsRow('F0062');
+          const currentLiab = resolveBsRow('F0054'), nonCurrentLiab = resolveBsRow('F0036');
 
           if (fixed.size && current.size && liab.size && equity.size) {
             BS_FIXED = fixed; BS_CURRENT = current; BS_LIAB = liab; BS_EQUITY = equity;
-            console.log(`  M-BALANCE: Fixed=${fixed.size} accts, Current=${current.size} accts, Liab=${liab.size} accts, Equity=${equity.size} accts`);
+            // Current/Non-Current liability sub-sets straight from the schedule, when it
+            // actually splits them (nonCurrentLiab is only non-empty now that SOFP-KFT's
+            // Long Term Liabilities row has real accounts) — CONFIG.ranges.currentLiab/
+            // nonCurrentLiab stay the fallback further down otherwise.
+            if (currentLiab.size && nonCurrentLiab.size) { BS_CURRENT_LIAB = currentLiab; BS_NONCURRENT_LIAB = nonCurrentLiab; }
+            console.log(`  SOFP-KFT: Fixed=${fixed.size} accts, Current=${current.size} accts, Liab=${liab.size} accts (CL=${currentLiab.size}, NCL=${nonCurrentLiab.size}), Equity=${equity.size} accts`);
 
             // Keep F0062's own child rows separate (Paid up Capital / Legal Reserves /
             // Other Reserves / Retained Earnings) rather than flattening them all into one
@@ -559,7 +582,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
           }
         }
       } catch (e) {
-        console.warn('  M-BALANCE fetch failed — using hardcoded account ranges:', e.message);
+        console.warn('  SOFP-KFT fetch failed — using hardcoded account ranges:', e.message);
       }
     } catch (e) {
       console.warn('  M-MGT-RPT fetch failed — using hardcoded account sets:', e.message);
@@ -1281,20 +1304,28 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     { name: 'Net Profit',      value: toM(netA),  type: 'total' }
   ];
 
-  let bsRows, glAccounts;
+  let bsRows, glAccounts, glEntriesBS;
   if (IS_HISTORICAL) {
     const [glE, rawGlAccounts] = await Promise.all([
       bcAvail ? cachedBc('KFT_GL_Entries', `?$filter=incomeBalance eq 'Balance Sheet' and postingDate le ${targetDate}`, bypassCache) : Promise.resolve([]),
       bcAvail ? cachedBc('KFT_GL_Accounts', undefined, bypassCache).catch(() => []) : Promise.resolve([])
     ]);
     glAccounts = rawGlAccounts;
+    glEntriesBS = glE;
     const bsMap = {};
     glE.forEach(e => { const k = String(e.accountNo); bsMap[k] = (bsMap[k] || 0) + num(e.amount); });
     bsRows = Object.entries(bsMap).map(([accountNo, balance]) => ({ accountNo, balance }));
   } else {
-    [bsRows, glAccounts] = await Promise.all([
+    // Also fetch dated entries in live mode (not just the historical-rebuild path) —
+    // KFT_GL_Balances only ever gives TODAY's cumulative balance, with no way to ask what
+    // it was at an earlier month-end. The trailing-months computation just below needs the
+    // raw dated entries to answer that automatically for any past month, straight from
+    // BC's own ledger, rather than depending on whether a historical sync snapshot happens
+    // to exist for that date.
+    [bsRows, glAccounts, glEntriesBS] = await Promise.all([
       bcAvail ? cachedBc('KFT_GL_Balances', undefined, bypassCache) : Promise.resolve([]),
-      bcAvail ? cachedBc('KFT_GL_Accounts', undefined, bypassCache).catch(() => []) : Promise.resolve([])
+      bcAvail ? cachedBc('KFT_GL_Accounts', undefined, bypassCache).catch(() => []) : Promise.resolve([]),
+      bcAvail ? cachedBc('KFT_GL_Entries', `?$filter=incomeBalance eq 'Balance Sheet' and postingDate le ${targetDate}`, bypassCache).catch(() => []) : Promise.resolve([])
     ]);
   }
 
@@ -1315,12 +1346,18 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     .filter(x => set.has(String(x.accountNo)))
     .reduce((s, x) => s + num(x.balance), 0);
 
-  // Prefer the real M-BALANCE schedule's account sets (matches BC's official Balance
+  // Prefer the real SOFP-KFT schedule's account sets (matches BC's official Balance
   // Sheet report exactly); fall back to the hardcoded CONFIG.ranges if the schedule
-  // couldn't be resolved this run. M-BALANCE has no current/non-current split for
-  // liabilities, so that distinction is still layered on via CONFIG.ranges either way.
-  const clAcctSet  = BS_LIAB ? new Set([...BS_LIAB].filter(a => inRange(a, CONFIG.ranges.currentLiab)))    : null;
-  const nclAcctSet = BS_LIAB ? new Set([...BS_LIAB].filter(a => inRange(a, CONFIG.ranges.nonCurrentLiab))) : null;
+  // couldn't be resolved this run. Current/Non-Current Liabilities prefer the schedule's
+  // own BS_CURRENT_LIAB/BS_NONCURRENT_LIAB (F0054/F0036) directly — intersecting the
+  // combined BS_LIAB (F0055, current+non-current together) with CONFIG.ranges.currentLiab/
+  // nonCurrentLiab the way this used to work only made sense back when BS_LIAB was itself
+  // just the current portion (the old M-BALANCE's Long Term Liabilities row was a dead
+  // stub); doing that intersection against the new combined set instead drops most of the
+  // real current-liability accounts (CONFIG.ranges.currentLiab doesn't cover SOFP-KFT's
+  // full, non-contiguous current-liability account list).
+  const clAcctSet  = BS_CURRENT_LIAB || (BS_LIAB ? new Set([...BS_LIAB].filter(a => inRange(a, CONFIG.ranges.currentLiab)))    : null);
+  const nclAcctSet = BS_NONCURRENT_LIAB || (BS_LIAB ? new Set([...BS_LIAB].filter(a => inRange(a, CONFIG.ranges.nonCurrentLiab))) : null);
   const invAcctSet = BS_CURRENT ? new Set([...BS_CURRENT].filter(a => inRange(a, CONFIG.ranges.inventory))) : null;
 
   const ca  = BS_CURRENT ? Gset(BS_CURRENT) : G('currentAssets');
@@ -1334,9 +1371,21 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
 
   // Balance Sheet — sub-category-grouped account rows for each BS section.
   // Assets are positive (DR normal), liabilities and equity are negated (CR stored).
-  const bsSectionRaw = (acctSet, negate = false) => {
-    const subMap = {}, subMinAcct = {};
-    bsRows.forEach(x => {
+  // `accounts` on each row/section (the GL account numbers behind that figure) exists
+  // purely so the frontend can ask the GL drilldown endpoint "show me the entries behind
+  // this number" — same click-to-source-entries behavior as BC itself — without the
+  // frontend needing to know anything about CoA subcategories or how a row was grouped.
+  // `balanceMap` (accountNo → balance), when passed, replaces bsRows as the balance
+  // source — used by the monthly trailing computation further below to produce the exact
+  // same row shape from a past month-end's running balances, so the frontend can show a
+  // Compare To column on the statement table by matching rows between two calls of this
+  // same function (one against `bsRows` for today, one against a month's snapshot).
+  const bsSectionRaw = (acctSet, negate = false, balanceMap = null) => {
+    const subMap = {}, subMinAcct = {}, subAccts = {};
+    const source = balanceMap
+      ? Object.entries(balanceMap).map(([accountNo, balance]) => ({ accountNo, balance }))
+      : bsRows;
+    source.forEach(x => {
       const a = String(x.accountNo);
       if (!acctSet.has(a)) return;
       const detail = acctDetailMap[a] || {};
@@ -1344,33 +1393,40 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       const bal = num(x.balance) * (negate ? -1 : 1);
       subMap[sub] = (subMap[sub] || 0) + bal;
       if (!subMinAcct[sub] || a < subMinAcct[sub]) subMinAcct[sub] = a;
+      (subAccts[sub] || (subAccts[sub] = new Set())).add(a);
     });
     const rows = Object.entries(subMap)
       .filter(([, v]) => v !== 0)
       .sort(([a], [b]) => (subMinAcct[a] || '').localeCompare(subMinAcct[b] || ''))
       .map(([rawName, balance]) => ({
         name: rawName.replace(/^\d+\s*[-.\s]+/, '').trim(),
-        balance: Math.round(balance)
+        balance: Math.round(balance),
+        accounts: [...subAccts[rawName]].sort()
       }));
     const total = rows.reduce((s, x) => s + x.balance, 0);
-    return { rows, total };
+    return { rows, total, accounts: [...acctSet].sort() };
   };
 
   // Same shape as bsSectionRaw, but one row per *schedule* row rather than one row per CoA
   // subcategory — see BS_EQUITY_ROWS' own comment above for why Equity specifically needs
   // this (Retained Earnings' accounts span the entire P&L range, which bsSectionRaw would
   // otherwise explode into 20+ individual revenue/expense line items).
-  const bsSectionByRows = (equityRows, negate = false) => {
+  const bsSectionByRows = (equityRows, negate = false, balanceMap = null) => {
+    const source = balanceMap
+      ? Object.entries(balanceMap).map(([accountNo, balance]) => ({ accountNo, balance }))
+      : bsRows;
     const rows = equityRows
       .map(r => ({
         name: r.label,
-        balance: Math.round(bsRows
+        balance: Math.round(source
           .filter(x => r.accounts.has(String(x.accountNo)))
-          .reduce((s, x) => s + num(x.balance) * (negate ? -1 : 1), 0))
+          .reduce((s, x) => s + num(x.balance) * (negate ? -1 : 1), 0)),
+        accounts: [...r.accounts].sort()
       }))
       .filter(r => r.balance !== 0);
     const total = rows.reduce((s, x) => s + x.balance, 0);
-    return { rows, total };
+    const accounts = [...new Set(equityRows.flatMap(r => [...r.accounts]))].sort();
+    return { rows, total, accounts };
   };
 
   const rangeSet = ([lo, hi]) => new Set(bsRows.map(x => String(x.accountNo)).filter(a => inRange(a, [lo, hi])));
@@ -1406,19 +1462,103 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       quickRatio:    cl ? +((ca - inv) / cl).toFixed(2) : null,
       debtToEquity:  eq ? +(liab / eq).toFixed(2) : null
     },
-    // Account-level sections for the Balance Sheet detail page
+    // Account-level sections for the Balance Sheet detail page. The *Accounts arrays
+    // alongside each grand total (themselves plain numbers, read by GrandTotalRow) are
+    // for the GL drilldown — "click this total to see every entry behind it", same as
+    // each row/section already carries its own `accounts` array.
     sections: {
       nonCurrentAssets:      ncaSection,
       currentAssets:         caSection,
       totalAssets:           ncaSection.total + caSection.total,
+      totalAssetsAccounts:   [...new Set([...ncaSection.accounts, ...caSection.accounts])].sort(),
       currentLiabilities:    clSection,
       nonCurrentLiabilities: nclSection,
       totalLiabilities:      clSection.total + nclSection.total,
+      totalLiabilitiesAccounts: [...new Set([...clSection.accounts, ...nclSection.accounts])].sort(),
       equity:                eqSection,
       totalEquity:           eqSection.total,
       totalLiabEquity:       clSection.total + nclSection.total + eqSection.total
     }
   };
+
+  // ── Balance Sheet — trailing 24 months, point-in-time ───────────────────────────────
+  // Unlike P&L, Balance Sheet accounts are cumulative since inception, so a given month's
+  // figure means "balance AS OF that month's end", not a sum of that month's own activity.
+  // Walk every dated GL entry once (glEntriesBS, fetched above in both live and historical
+  // mode specifically for this), keeping a running per-account cumulative balance, and
+  // snapshot it at each of the last 24 month-end boundaries — this is what lets the Balance
+  // Sheet page answer "July 2026" automatically straight from BC's own ledger, for any
+  // month, instead of depending on whether a historical sync snapshot happens to exist for
+  // that exact date. 24 rather than 12 specifically so a year-over-year comparison (e.g.
+  // July 2026 vs July 2025) has its prior-year month available — both PeriodTree (now
+  // showing as many quarters as the data actually spans, not a hardcoded 4) and
+  // ComparePicker's own "explicit" dropdown reach every month in this array, so last
+  // year's matching month is directly pickable as a Compare To target.
+  const bsMonthly = [];
+  if (glEntriesBS && glEntriesBS.length) {
+    const bsTargetDt = new Date(targetDate);
+    const monthsBS = Array.from({ length: 24 }, (_, i) => {
+      const d = new Date(bsTargetDt.getFullYear(), bsTargetDt.getMonth() - (23 - i), 1);
+      return {
+        label: d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+        end:   new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59)
+      };
+    });
+    const sortedEntries = [...glEntriesBS].sort((a, b) => new Date(a.postingDate) - new Date(b.postingDate));
+    const running = {};
+    const GsetRunning = set => [...set].reduce((s, a) => s + (running[a] || 0), 0);
+    let idx = 0;
+    monthsBS.forEach(m => {
+      while (idx < sortedEntries.length && new Date(sortedEntries[idx].postingDate) <= m.end) {
+        const e = sortedEntries[idx];
+        const a = String(e.accountNo);
+        running[a] = (running[a] || 0) + num(e.amount);
+        idx++;
+      }
+      const mNca  = BS_FIXED   ? GsetRunning(BS_FIXED)   : 0;
+      const mCa   = BS_CURRENT ? GsetRunning(BS_CURRENT) : 0;
+      const mInv  = invAcctSet ? GsetRunning(invAcctSet) : 0;
+      const mCl   = Math.abs(clAcctSet  ? GsetRunning(clAcctSet)  : 0);
+      const mNcl  = Math.abs(nclAcctSet ? GsetRunning(nclAcctSet) : 0);
+      const mLiab = Math.abs(BS_LIAB   ? GsetRunning(BS_LIAB)   : 0);
+      const mEq   = BS_EQUITY  ? Math.abs(GsetRunning(BS_EQUITY)) : 0;
+      // Same per-subcategory/per-equity-row breakdown as the live `sections` above (reusing
+      // the same two grouping functions against `running` instead of `bsRows`), raw ETB —
+      // lets the Balance Sheet Statement table add a Compare To column by matching rows
+      // between this and the live sections by `name`, instead of only comparing the 7
+      // section-level scalars the KPI cards already show.
+      const sectionsRows = {
+        nonCurrentAssets:      bsSectionRaw(BS_FIXED   || rangeSet(CONFIG.ranges.nonCurrentAssets), false, running).rows,
+        currentAssets:         bsSectionRaw(BS_CURRENT || rangeSet(CONFIG.ranges.currentAssets),    false, running).rows,
+        currentLiabilities:    bsSectionRaw(clAcctSet   || rangeSet(CONFIG.ranges.currentLiab),     true,  running).rows,
+        nonCurrentLiabilities: bsSectionRaw(nclAcctSet  || rangeSet(CONFIG.ranges.nonCurrentLiab),  true,  running).rows,
+        equity: BS_EQUITY_ROWS ? bsSectionByRows(BS_EQUITY_ROWS, true, running).rows : []
+      };
+      bsMonthly.push({
+        label: m.label,
+        // YYYY-MM-DD month-end — lets the frontend ask the GL drilldown endpoint for
+        // entries "as of" this exact historical month instead of always today's date,
+        // once a period filter picks a month other than the live/current one.
+        asOf: m.end.toISOString().slice(0, 10),
+        totalAssets:        toM(mNca + mCa),
+        nonCurrentAssets:    toM(mNca),
+        currentAssets:       toM(mCa),
+        inventory:           toM(mInv),
+        totalLiabilities:    toM(mLiab),
+        currentLiabilities:  toM(mCl),
+        nonCurrentLiabilities: toM(mNcl),
+        equity:              toM(mEq),
+        sectionsRows,
+        ratios: {
+          currentRatio: mCl ? +(mCa / mCl).toFixed(2) : null,
+          quickRatio:   mCl ? +((mCa - mInv) / mCl).toFixed(2) : null,
+          debtToEquity: mEq ? +(mLiab / mEq).toFixed(2) : null
+        }
+      });
+    });
+    console.log(`  Balance Sheet monthly: ${bsMonthly.length} months, ${sortedEntries.length} dated entries`);
+  }
+  balanceSheet.monthly = bsMonthly;
 
   // ── Tax (VAT / WHT / Corporate / Payroll) ───────────────────────────────────
   // Tax type accounts are resolved dynamically from KFT_Chart_Of_Accounts (subcategory

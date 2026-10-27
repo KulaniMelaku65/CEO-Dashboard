@@ -31,6 +31,27 @@ const COLORS = {
   ebitda:      '#2EBD85',
 }
 
+// Splits a plain "Month Year" label (e.g. "January 2025") into its two parts so a
+// single-month selection displays as separate Month / Year fields — the same visual
+// format as the People & Culture / HR Analysis filter bar — without changing the
+// underlying control (YTD/quarter/multi-month selection and Compare To still work;
+// a quarter/YTD/multi-month summary has no clean split, so it just shows its own text).
+function splitMonthYear(label) {
+  const m = /^(\D+?)\s+(\d{4})$/.exec(label || '')
+  return m ? [m[1], m[2]] : null
+}
+function SplitLabel({ label }) {
+  const parts = splitMonthYear(label)
+  if (!parts) return <span className="truncate">{label}</span>
+  return (
+    <span className="flex items-center gap-2 min-w-0 flex-1">
+      <span className="truncate">{parts[0]}</span>
+      <span className="w-px self-stretch bg-border flex-shrink-0" />
+      <span className="flex-shrink-0">{parts[1]}</span>
+    </span>
+  )
+}
+
 // Period filter — identical to Financial Performance's PeriodTree (copied rather than
 // shared, matching how Financial2.jsx was built as its own full replica).
 function PeriodTree({ mData, selected, onChange }) {
@@ -73,7 +94,7 @@ function PeriodTree({ mData, selected, onChange }) {
         onClick={() => setOpen(o => !o)}
         className="flex items-center justify-between gap-2 bg-white border border-border rounded-xl px-3 py-2 text-xs font-bold text-navy"
       >
-        <span className="truncate">{summary}</span>
+        <SplitLabel label={summary} />
         <span className="text-muted text-[9px]">{open ? '▲' : '▼'}</span>
       </button>
       {open && (
@@ -155,7 +176,7 @@ function ComparePicker({ mode, mData, current, value, onChange }) {
         onClick={() => setOpen(o => !o)}
         className="flex items-center justify-between gap-2 bg-white border border-border rounded-xl px-3 py-2 text-xs font-bold text-navy"
       >
-        <span className="truncate">{summary}</span>
+        <SplitLabel label={summary} />
         <span className="text-muted text-[9px]">{open ? '▲' : '▼'}</span>
       </button>
       {open && (
@@ -385,6 +406,28 @@ export default function BusinessLinePL({ data }) {
   ]
   const maxMix = Math.max(1, ...c.revenueMix.map(r => Math.abs(r.actual)))
 
+  // Positive bars (Revenue, Gross profit, EBITDA) grow rightward from zero; negative ones
+  // (Cost of sales, OPEX) grow leftward. Recharts' built-in LabelList `position="right"`
+  // always places the label past the bar's higher-x edge regardless of sign — for a
+  // negative bar that edge IS the zero-crossing, not its outer end, so the label lands
+  // right next to the zero line instead of out past the bar, overlapping the Y-axis
+  // category text next to it (worse the narrower the chart gets and "Cost of sales" wraps
+  // to two lines). This renders the label itself from the bar's actual geometry Recharts
+  // hands back (x/width in real pixels for however wide the container/bar ended up, so it
+  // tracks screen size and data changes automatically) and always anchors it on the bar's
+  // OUTER edge — away from the zero line — instead of the inner one.
+  const BridgeLabel = (props) => {
+    const { x, y, width, height, value } = props
+    const isNeg = value < 0
+    const labelX = isNeg ? x - 6 : x + width + 6
+    return (
+      <text x={labelX} y={y + height / 2} dy={4} textAnchor={isNeg ? 'end' : 'start'}
+        style={{ fontSize: 11, fontWeight: 700, fill: '#6B7C93' }}>
+        {fmtETB(Math.abs(value))}
+      </text>
+    )
+  }
+
   return (
     <div className="space-y-5">
       {/* Business line selector + period filter */}
@@ -402,7 +445,12 @@ export default function BusinessLinePL({ data }) {
             </button>
           ))}
         </div>
-        <div className="flex flex-wrap items-end gap-2.5">
+        {/* ml-auto: when this group wraps onto its own line below the business-line
+            buttons (narrower viewports, or once Compare To/Clear filters widen it),
+            flexbox's default justify-between would otherwise snap a lone wrapped item
+            to the line's start (left) — the auto margin keeps it pinned to the right,
+            same as Financial Performance's identical header row. */}
+        <div className="flex flex-wrap items-end gap-2.5 ml-auto">
           <PeriodTree mData={mData} selected={selMonths} onChange={setSelMonths} />
           {compareMode && (
             <ComparePicker
@@ -500,8 +548,12 @@ export default function BusinessLinePL({ data }) {
           <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
             <h3 className="text-sm font-bold text-navy mb-3">Revenue to profit bridge</h3>
             <ResponsiveContainer width="100%" height={190}>
-              <BarChart data={bridgeData} layout="vertical" margin={{ top: 5, right: 40, left: 5, bottom: 5 }}>
-                <XAxis type="number" hide />
+              <BarChart data={bridgeData} layout="vertical" margin={{ top: 5, right: 56, left: 5, bottom: 5 }}>
+                {/* Padding the domain past the real min/max (rather than letting bars span
+                    edge-to-edge) reserves room for BridgeLabel's outer-edge placement on
+                    whichever bar ends up most negative/positive, so its label never has to
+                    crowd the Y-axis column — scales with whatever that extreme value is. */}
+                <XAxis type="number" hide domain={[(min) => (min < 0 ? min * 1.35 : 0), (max) => max * 1.05]} />
                 {/* Muted gray, not navy — this card is "bg-white" in light mode but remapped to a
                     dark navy card by .dark-app (index.css); navy text would vanish against that.
                     Every other chart on a bg-white card in this app uses this same '#6B7C93' for
@@ -510,8 +562,7 @@ export default function BusinessLinePL({ data }) {
                 <Tooltip formatter={(v) => fmtETB(Math.abs(v))} />
                 <Bar dataKey="value" radius={[0, 6, 6, 0]}>
                   {bridgeData.map((d, i) => <Cell key={i} fill={d.color} />)}
-                  <LabelList dataKey="value" position="right" formatter={(v) => fmtETB(Math.abs(v))}
-                    style={{ fontSize: 11, fontWeight: 700, fill: '#6B7C93' }} />
+                  <LabelList dataKey="value" content={BridgeLabel} />
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
