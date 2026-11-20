@@ -147,22 +147,26 @@ function sumRange(rows, k, af = 'accountNo', amf = 'amount') {
 // it, since the main snapshot build and the on-demand route source it differently
 // (the snapshot already has it in hand; the route fetches fresh, scoped to the
 // requested period).
-// BC schedule name + the RowNos of its summary rows. Finance renamed "DIRECT CF" to
-// "CFS-REPORT" (Nov 2026) and re-coded the totals; if they rename again, update here.
-const CF_SCHEDULE = 'CFS-REPORT';
-const CF_ROWS = {
-  operating: 'R100', investing: 'R200', financing: 'R300', fxEffect: 'R400',
-  totalChange: 'R500', openingCash: 'R600', calculatedClosing: 'R700',
-  actualEnding: 'R800', check: 'R900'
-};
+// BC schedule name + the RowNos of its summary rows. Finance has renamed this schedule
+// before ("DIRECT CF" -> "CFS-REPORT" -> "CF-DIRECT"), so this is just the last name seen,
+// not a hard requirement: KFT_Direct_CF_Lines only ever holds one cash flow schedule, so if
+// this name isn't found but exactly one ScheduleName comes back, that one is used instead
+// (see fallback below) and this constant is for diagnostics/display only.
+const CF_SCHEDULE = 'CF-DIRECT';
 async function buildDirectCashflow({ glEntriesAll, periodStart, periodEnd }) {
   const empty = { rows: [], asOf: periodEnd, periodStart, check: null };
   try {
     const { cfLines, coaEndTotals, coaPostingRows } = await getBcStatic();
-    const cfLinesSched = (cfLines || []).filter(r => r.ScheduleName === CF_SCHEDULE);
-    if (!cfLinesSched.length) {
-      const seen = [...new Set((cfLines || []).map(r => r.ScheduleName))].join(', ') || 'none';
-      console.warn(`  Cash Flow schedule "${CF_SCHEDULE}" not found in KFT_Direct_CF_Lines (schedules returned: ${seen}) — was it renamed in BC?`);
+    const seenSchedules = [...new Set((cfLines || []).map(r => r.ScheduleName))];
+    let cfLinesSched = (cfLines || []).filter(r => r.ScheduleName === CF_SCHEDULE);
+    if (!cfLinesSched.length && seenSchedules.length === 1) {
+      // Finance renamed the schedule again — KFT_Direct_CF_Lines always holds exactly one
+      // cash flow schedule, so whichever single name comes back IS it; use it rather than
+      // going blank, and just log the drift so the constant above can be updated to match.
+      console.warn(`  Cash Flow schedule is now named "${seenSchedules[0]}" in BC, not "${CF_SCHEDULE}" — using it anyway. Update CF_SCHEDULE in snapshot-builder.js to match.`);
+      cfLinesSched = cfLines.filter(r => r.ScheduleName === seenSchedules[0]);
+    } else if (!cfLinesSched.length) {
+      console.warn(`  Cash Flow schedule "${CF_SCHEDULE}" not found in KFT_Direct_CF_Lines (schedules returned: ${seenSchedules.join(', ') || 'none'}) — was it renamed in BC?`);
     }
     const cfRowMap = {};
     cfLinesSched.forEach(r => { if (r.RowNo) cfRowMap[r.RowNo] = r; });
@@ -293,21 +297,43 @@ async function buildDirectCashflow({ glEntriesAll, periodStart, periodEnd }) {
         };
       });
 
-    const byRowNo = Object.fromEntries(rows.filter(r => r.rowNo).map(r => [r.rowNo, r]));
+    // Found by RowType/description rather than the hardcoded RowNo codes above — Finance has
+    // renumbered this schedule's RowNos more than once (see CF_SCHEDULE comment), but "the
+    // row that IS the beginning balance", "...the ending balance", and "the operating/
+    // investing/financing/exchange-rate total" are schedule-shape facts BC enforces via
+    // RowType, and plain-English activity names that don't change even when the codes do.
+    // rowNo/value != null excludes section headers like "CASH FROM OPERATING EXPENSES",
+    // which would otherwise match before the actual "Net cash from operating activities" total.
+    const byDesc = (re) => rows.find(r => r.rowNo && r.value != null && re.test(r.description || ''));
+    const openingRow  = rows.find(r => r.rowType === 'Beginning Balance');
+    const endingRow   = rows.find(r => r.rowType === 'Balance at Date');
+    const operatingRow = byDesc(/operating/i);
+    const investingRow = byDesc(/investing/i);
+    const financingRow = byDesc(/financing/i);
+    const fxRow         = byDesc(/exchange/i);
+    const netCashOperating = operatingRow?.value ?? null;
+    const netCashInvesting = investingRow?.value ?? null;
+    const netCashFinancing = financingRow?.value ?? null;
+    const fxEffect          = fxRow?.value ?? null;
+    // Computed here rather than read off a BC row: Finance has changed which row (if any)
+    // holds this total, and what sign convention its own CHECK formula uses, more than once.
+    // Summing the activity totals we already identified above is immune to both.
+    const totalChange = [netCashOperating, netCashInvesting, netCashFinancing, fxEffect]
+      .every(v => v == null) ? null
+      : [netCashOperating, netCashInvesting, netCashFinancing, fxEffect].reduce((s, v) => s + (v || 0), 0);
+    const openingCash = openingRow?.value ?? null;
+    const actualEndingCash = endingRow?.value ?? null;
+    const calculatedClosingCash = (openingCash != null && totalChange != null) ? openingCash + totalChange : null;
+    // Should be ~0 — gap between the opening balance plus this period's computed activity
+    // vs. BC's own actual ending cash balance for the same accounts.
+    const check = (calculatedClosingCash != null && actualEndingCash != null) ? calculatedClosingCash - actualEndingCash : null;
+
     return {
       rows,
       asOf: periodEnd,
       periodStart,
-      netCashOperating: byRowNo[CF_ROWS.operating]?.value ?? null,
-      netCashInvesting: byRowNo[CF_ROWS.investing]?.value ?? null,
-      netCashFinancing: byRowNo[CF_ROWS.financing]?.value ?? null,
-      fxEffect: byRowNo[CF_ROWS.fxEffect]?.value ?? null,
-      totalChange: byRowNo[CF_ROWS.totalChange]?.value ?? null,
-      openingCash: byRowNo[CF_ROWS.openingCash]?.value ?? null,
-      calculatedClosingCash: byRowNo[CF_ROWS.calculatedClosing]?.value ?? null,
-      actualEndingCash: byRowNo[CF_ROWS.actualEnding]?.value ?? null,
-      // Should be ~0 — BC's own CHECK row (calculated closing − actual ending cash), as displayed.
-      check: byRowNo[CF_ROWS.check]?.value ?? null
+      netCashOperating, netCashInvesting, netCashFinancing, fxEffect, totalChange,
+      openingCash, calculatedClosingCash, actualEndingCash, check
     };
   } catch (e) {
     console.warn('  Direct Cash Flow schedule build failed:', e.message);
