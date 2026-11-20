@@ -25,9 +25,11 @@ export const glDrilldown = {
 }
 
 export const cashflow = {
-  // month omitted = that whole calendar year. Powers the Cashflow page's own
-  // Year/Month filter, computed fresh server-side for whatever period is picked.
-  get: (year, month) => req(`/api/cashflow?year=${year}${month ? `&month=${month}` : ''}`),
+  // from/to: an arbitrary YYYY-MM-DD period (a month, a quarter, a multi-month span —
+  // whatever the Cashflow page's Year/Quarter/Month filter tree resolved client-side,
+  // same control Balance Sheet uses). Computed fresh server-side for whatever period
+  // is picked, never baked into the main snapshot.
+  get: (from, to) => req(`/api/cashflow?from=${from}&to=${to}`),
 }
 
 export const safeeBudget = {
