@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { fmtETB, fmtDate } from '../lib/fmt.js'
 import { cashflow as cashflowApi } from '../lib/api.js'
 import GLDrilldownPanel from '../components/GLDrilldownPanel.jsx'
+import { usePeriodSelection, YearPeriodFilterBar, yearsFromMonthData } from '../components/PeriodFilterBar.jsx'
 
 const NAVY   = '#0F5565'
 const TEAL   = '#12707F'
@@ -17,7 +18,9 @@ function fmtSigned(value) {
   return { text: `ETB ${fmtETB(value)}`, color: undefined }
 }
 
-function StatCard({ label, value, sub, accent }) {
+// `delta`/`deltaLabel`, when a Compare To baseline is active, show a small vs-prior
+// line with an ▲/▼ arrow — same convention Balance Sheet's StatCard uses.
+function StatCard({ label, value, sub, accent, delta, deltaLabel }) {
   return (
     <div className="bg-white rounded-2xl border border-border shadow-card p-4 relative overflow-hidden">
       <div className="absolute left-0 top-0 bottom-0 w-1.5" style={{ background: accent || NAVY }} />
@@ -25,6 +28,11 @@ function StatCard({ label, value, sub, accent }) {
         <p className="text-[10px] font-extrabold uppercase tracking-widest text-muted mb-1">{label}</p>
         <p className="text-xl font-extrabold text-ink leading-none mb-1">{value}</p>
         {sub && <p className="text-[10px] text-muted">{sub}</p>}
+        {delta != null && (
+          <p className="text-[10px] font-semibold mt-1" style={{ color: delta >= 0 ? '#2E7D32' : '#D32F2F' }}>
+            {delta >= 0 ? '▲' : '▼'} ETB {fmtETB(Math.abs(delta))} vs {deltaLabel}
+          </p>
+        )}
       </div>
     </div>
   )
@@ -89,12 +97,20 @@ function drillWindow(row, periodStart, periodEnd) {
   return { asOf: periodEnd, from: periodStart }
 }
 
+// Same compare-column look as Balance Sheet's own CompareCell.
+function CompareCell({ value }) {
+  const { text } = fmtSigned(value)
+  return <td className="px-5 py-2 text-right text-[13px] text-muted align-middle">{text}</td>
+}
+
 // One non-header row of the statement, matching BC's own "CFS-REPORT" account schedule
 // layout exactly (same row order/indentation/bold as BC's own report). Rows with
 // accounts behind them are clickable — same click-a-number-to-see-the-ledger drilldown
-// as the Balance Sheet, opening the GL entries directly beneath the row.
-function StatementRow({ row, drillOpen, onDrill, periodStart, periodEnd }) {
-  if (!row.rowNo && !row.description) return <tr><td colSpan={2} className="py-1.5" /></tr>
+// as the Balance Sheet, opening the GL entries directly beneath the row. `compareValue`,
+// when a Compare To baseline is active, is that baseline period's own value for this
+// same schedule line (matched by lineNo — see compareByLineNo in the page body).
+function StatementRow({ row, drillOpen, onDrill, periodStart, periodEnd, showCompare, compareValue }) {
+  if (!row.rowNo && !row.description) return <tr><td colSpan={showCompare ? 3 : 2} className="py-1.5" /></tr>
 
   const { text, color } = fmtSigned(row.value)
   const pad = 20 + (row.indentation || 0) * 16
@@ -118,10 +134,11 @@ function StatementRow({ row, drillOpen, onDrill, periodStart, periodEnd }) {
         >
           {text}
         </td>
+        {showCompare && <CompareCell value={compareValue} />}
       </tr>
       {drillOpen && (
         <GLDrilldownPanel
-          colSpan={2}
+          colSpan={showCompare ? 3 : 2}
           label={row.description}
           accounts={row.accounts}
           asOf={asOf}
@@ -139,12 +156,12 @@ function StatementRow({ row, drillOpen, onDrill, periodStart, periodEnd }) {
 // same tinted-header + click-to-expand/collapse pattern as the Balance Sheet statement,
 // so the two statements read as one consistent "system" instead of Cashflow being a
 // single long flat table next to Balance Sheet's collapsible one.
-function StatementSection({ header, rows, defaultExpanded = true, drillLine, onDrill, periodStart, periodEnd }) {
+function StatementSection({ header, rows, defaultExpanded = true, drillLine, onDrill, periodStart, periodEnd, showCompare, compareByLineNo }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
   return (
     <>
       <tr className="cursor-pointer select-none" style={{ background: NAVY + '10' }} onClick={() => setExpanded(e => !e)}>
-        <td colSpan={2} className="px-5 py-2 text-[11px] font-extrabold tracking-widest uppercase text-ink">
+        <td colSpan={showCompare ? 3 : 2} className="px-5 py-2 text-[11px] font-extrabold tracking-widest uppercase text-ink">
           <span className="mr-2 text-[10px]">{expanded ? '▼' : '▶'}</span>
           {header.description}
         </td>
@@ -154,52 +171,101 @@ function StatementSection({ header, rows, defaultExpanded = true, drillLine, onD
           key={row.lineNo} row={row}
           drillOpen={drillLine === row.lineNo} onDrill={onDrill}
           periodStart={periodStart} periodEnd={periodEnd}
+          showCompare={showCompare} compareValue={compareByLineNo?.get(row.lineNo)}
         />
       ))}
     </>
   )
 }
 
+// Trailing months from Jan 2024 through the current month, purely to drive the shared
+// Year/Quarter/Month filter tree (PeriodTree/usePeriodSelection) the same way Balance
+// Sheet's own 24-month `monthly` array does — Cashflow has no equivalent pre-loaded
+// array of its own (each period's full statement is computed fresh on demand), so this
+// carries only {label, from, to} for date-range lookups, never any figures.
+function buildMonthsWindow() {
+  const months = []
+  const now = new Date()
+  const start = new Date(2024, 0, 1)
+  for (let d = new Date(start); d <= now; d.setMonth(d.getMonth() + 1)) {
+    const y = d.getFullYear(), m = d.getMonth()
+    const pad = n => String(n).padStart(2, '0')
+    const lastDay = new Date(y, m + 1, 0).getDate()
+    months.push({
+      label: `${MONTH_NAMES[m]} ${y}`,
+      from: `${y}-${pad(m + 1)}-01`,
+      to: `${y}-${pad(m + 1)}-${pad(lastDay)}`
+    })
+  }
+  return months
+}
+const MONTHS_WINDOW = buildMonthsWindow()
+
 export default function CashFlow({ data }) {
   const liveCf = data?.cashflow?.directStatement
 
-  // Year/Month filter — null/null means "live" (the snapshot's own current-year-to-
-  // date statement, data.cashflow.directStatement, no extra fetch needed). Picking a
-  // year (optionally + month) fetches that period fresh from /api/cashflow, since the
-  // snapshot itself only ever carries the current year.
-  const [year, setYear]       = useState(null)
-  const [month, setMonth]     = useState(null)
+  const mData = MONTHS_WINDOW.map(m => ({ label: m.label }))
+  const sel = usePeriodSelection(mData)
+  // Same Year dropdown + PeriodTree combo Balance Sheet uses (YearPeriodFilterBar) —
+  // "nothing selected" here means the whole calendar year (this is a flow statement
+  // summed across a period, not a point-in-time balance, so there's no "latest month"
+  // fallback the way Balance Sheet resolves an empty selection).
+  const liveYear = String(new Date().getFullYear())
+  const [year, setYear] = useState(liveYear)
+  const years = (() => { const ys = yearsFromMonthData(mData); return ys.includes(liveYear) ? ys : [liveYear, ...ys] })()
+  const isLive = sel.selMonths.length === 0 && year === liveYear
+
+  // A set of mData indices → the {from, to} date range it spans (min month's 1st to max
+  // month's last day) — one month, a quarter, or any arbitrary multi-month selection.
+  const rangeFor = (idxs) => {
+    if (!idxs || !idxs.length) return null
+    const lo = MONTHS_WINDOW[Math.min(...idxs)], hi = MONTHS_WINDOW[Math.max(...idxs)]
+    return lo && hi ? { from: lo.from, to: hi.to } : null
+  }
+  const primaryRange = sel.selMonths.length > 0 ? rangeFor(sel.selMonths) : { from: `${year}-01-01`, to: `${year}-12-31` }
+  const compareRange = rangeFor(sel.priorMonths)
+
   const [filteredCf, setFilteredCf] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError]     = useState('')
+  const [compareCf, setCompareCf]   = useState(null)
+  const [loading, setLoading]       = useState(false)
+  const [error, setError]           = useState('')
   // One GL drilldown open at a time (lineNo of the row); clicking it again closes it.
   const [drillLine, setDrillLine] = useState(null)
   const toggleDrill = (lineNo) => setDrillLine(cur => cur === lineNo ? null : lineNo)
 
   // A different period's statement has different figures — close any open drilldown.
-  useEffect(() => { setDrillLine(null) }, [year, month])
+  useEffect(() => { setDrillLine(null) }, [primaryRange?.from, primaryRange?.to])
 
   useEffect(() => {
-    if (!year) { setFilteredCf(null); setError(''); return }
+    if (isLive) { setFilteredCf(null); setError(''); return }
     let cancelled = false
     setLoading(true); setError('')
-    cashflowApi.get(year, month)
+    cashflowApi.get(primaryRange.from, primaryRange.to)
       .then(r => r.ok ? r.json() : r.json().then(e => Promise.reject(new Error(e.error || 'Failed to load.'))))
       .then(j => { if (!cancelled) setFilteredCf(j) })
       .catch(e => { if (!cancelled) setError(typeof e.message === 'string' ? e.message : 'Failed to load cash flow for that period.') })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [year, month])
+  }, [isLive, primaryRange?.from, primaryRange?.to])
 
-  // Years offered go back to the earliest year BC has any ledger activity for
-  // (end of 2024) through the current calendar year.
-  const currentYear = new Date().getFullYear()
-  const years = []
-  for (let y = currentYear; y >= 2024; y--) years.push(y)
+  // Compare To baseline — fetched independently of the primary period so a slow/failed
+  // compare fetch never blocks the primary statement from showing.
+  useEffect(() => {
+    if (!compareRange) { setCompareCf(null); return }
+    let cancelled = false
+    cashflowApi.get(compareRange.from, compareRange.to)
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { if (!cancelled) setCompareCf(j) })
+      .catch(() => { if (!cancelled) setCompareCf(null) })
+    return () => { cancelled = true }
+  }, [compareRange?.from, compareRange?.to])
 
-  const cf = year ? filteredCf : liveCf
+  const cf = isLive ? liveCf : filteredCf
   const rows = cf?.rows || []
   const checkOk = cf?.check != null && Math.abs(cf.check) < 1 // within ETB 1M of reconciling
+  const showCompare = !!compareCf
+  const compareByLineNo = showCompare ? new Map(compareCf.rows.map(r => [r.lineNo, r.value])) : null
+  const delta = (curr, prior) => (curr == null || prior == null) ? null : +(curr - prior).toFixed(1)
 
   // Group the flat row list into sections at each header row (no rowNo, has a
   // description) — same shape Balance Sheet's statement collapses by, so the two pages'
@@ -226,18 +292,16 @@ export default function CashFlow({ data }) {
               : 'Direct Method Statement · source: Business Central'}
           </p>
         </div>
-        <YearMonthFilter
-          year={year} month={month}
-          onYear={y => { setYear(y); setMonth(null) }}
-          onMonth={setMonth}
-          onClear={() => { setYear(null); setMonth(null) }}
-          years={years}
+        <YearPeriodFilterBar
+          sel={sel} mData={mData} year={year} years={years}
+          onYearChange={y => { setYear(y); sel.setSelMonths([]) }}
+          onClear={(sel.selMonths.length > 0 || year !== liveYear) ? () => { sel.clearPeriod(); setYear(liveYear) } : null}
         />
       </div>
 
       {loading && (
           <div className="bg-white rounded-2xl border border-border p-10 text-center text-muted text-sm">
-            Loading cash flow for {month ? `${MONTH_NAMES[month - 1]} ` : ''}{year}…
+            Loading cash flow for {sel.periodLabel}…
           </div>
         )}
 
@@ -257,14 +321,18 @@ export default function CashFlow({ data }) {
           <>
             {/* KPI cards — the three activity totals plus the net change they roll up to */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <StatCard label="Operating Activities" value={fmtSigned(cf.netCashOperating).text} accent={TEAL} />
-              <StatCard label="Investing Activities" value={fmtSigned(cf.netCashInvesting).text} accent={ORANGE} />
-              <StatCard label="Financing Activities" value={fmtSigned(cf.netCashFinancing).text} accent={NAVY} />
+              <StatCard label="Operating Activities" value={fmtSigned(cf.netCashOperating).text} accent={TEAL}
+                delta={showCompare ? delta(cf.netCashOperating, compareCf.netCashOperating) : null} deltaLabel={sel.priorLabel} />
+              <StatCard label="Investing Activities" value={fmtSigned(cf.netCashInvesting).text} accent={ORANGE}
+                delta={showCompare ? delta(cf.netCashInvesting, compareCf.netCashInvesting) : null} deltaLabel={sel.priorLabel} />
+              <StatCard label="Financing Activities" value={fmtSigned(cf.netCashFinancing).text} accent={NAVY}
+                delta={showCompare ? delta(cf.netCashFinancing, compareCf.netCashFinancing) : null} deltaLabel={sel.priorLabel} />
               <StatCard
                 label="Total Change in Cash"
                 value={fmtSigned(cf.totalChange).text}
                 accent={(cf.totalChange || 0) >= 0 ? GREEN : RED}
                 sub="Operating + Investing + Financing"
+                delta={showCompare ? delta(cf.totalChange, compareCf.totalChange) : null} deltaLabel={sel.priorLabel}
               />
             </div>
 
@@ -300,7 +368,7 @@ export default function CashFlow({ data }) {
               <div className="px-5 py-4 border-b border-border">
                 <h3 className="text-sm font-bold text-ink">Cashflow Statement</h3>
                 <p className="text-[10px] text-muted mt-0.5">
-                  {fmtDate(cf.periodStart)} – {fmtDate(cf.asOf)} · amounts in ETB · click a section header to expand / collapse · click an underlined figure to see its GL entries
+                  {fmtDate(cf.periodStart)} – {fmtDate(cf.asOf)}{showCompare ? ` vs ${sel.priorLabel}` : ''} · amounts in ETB · click a section header to expand / collapse · click an underlined figure to see its GL entries
                 </p>
               </div>
               <table className="w-full text-sm">
@@ -310,6 +378,7 @@ export default function CashFlow({ data }) {
                       key={s.header.lineNo ?? i} header={s.header} rows={s.rows}
                       drillLine={drillLine} onDrill={toggleDrill}
                       periodStart={cf.periodStart} periodEnd={cf.asOf}
+                      showCompare={showCompare} compareByLineNo={compareByLineNo}
                     />
                   ))}
                 </tbody>
