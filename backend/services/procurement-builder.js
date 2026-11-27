@@ -4,10 +4,37 @@ const { bc } = require('./bc-client');
 // fast rebuild (department/budget-source reassignment) reuses the last fetch for each of
 // these 13 endpoints instead of repeating them — an override can't have changed BC data.
 const _procCache = new Map();
-function cachedBc(name, bypassCache) {
-  if (!bypassCache && _procCache.has(name)) return Promise.resolve(_procCache.get(name));
-  return bc(name).then(rows => { _procCache.set(name, rows); return rows; });
+function cachedBc(name, bypassCache, query = '') {
+  const key = name + query;
+  if (!bypassCache && _procCache.has(key)) return Promise.resolve(_procCache.get(key));
+  return bc(name, query).then(rows => { _procCache.set(key, rows); return rows; });
 }
+
+// Supporting feeds — not reports of their own, so they're not in ENDPOINT_NAMES (that list
+// drives each report's status). Both are best-effort: on failure the pages just lose the
+// extra detail (rejections/SLA, invoice currency) rather than the whole report.
+//  - approvals: BC's approval entries for the three procurement documents — requisitions
+//    (purchase quotes), purchase orders, and purchase payment vouchers (PPV…, the voucher
+//    "Generate Payment" creates). The documents' own status fields only say Open/Pending/
+//    Released — a rejected request drops back to Open — so rejections and when each was
+//    sent/approved (the cycle-time and SLA figures) only exist here.
+//  - orderLinks: each purchase order's `quoteNumber` — the requisition it was made from —
+//    which links PR → PO for the end-to-end cycle.
+//  - ppv: purchase payment vouchers. Foreign-currency purchases are paid through these
+//    rather than posted as foreign-currency purchase invoices, so they're also the source
+//    of foreign-currency spend. The feed has no PO number, so PO → voucher can't be linked.
+//  - invoiceCurrency: one vendor-ledger entry per posted purchase invoice, which carries
+//    the invoice's currency + its ETB (LCY) equivalent. The spend feed's `amount` is in the
+//    invoice's own currency and has no currency field, so this is the only way to tell a
+//    foreign-currency invoice apart and convert it.
+const SUPPORT_FEEDS = {
+  // Two fetches — BC's OData rejects startswith() combined with `or` in one filter.
+  approvals:       ['essApprovalEntries', "?$filter=documentType eq 'Quote' or documentType eq 'Order'&$select=entryNo,documentNo,sequenceNo,status,dateTimeSentForApproval,lastDateTimeModified"],
+  ppvApprovals:    ['essApprovalEntries', "?$filter=startswith(documentNo,'PPV')&$select=entryNo,documentNo,sequenceNo,status,dateTimeSentForApproval,lastDateTimeModified"],
+  orderLinks:      ['purchaseDocuments', "?$filter=documentType eq 'Order'&$select=number,quoteNumber"],
+  ppv:             ['KFT_Direct_Pay_Vouchers', "?$filter=startswith(voucherNo,'PPV')"],
+  invoiceCurrency: ['VendorLedgerEntries', "?$filter=Document_Type eq 'Invoice'&$select=Document_No,Currency_Code,Amount,Amount_LCY"],
+};
 
 // Every Procurement endpoint is best-effort: one 404/empty page must not take down the rest
 // of the snapshot (or the other procurement pages). `endpoints` reports each one's status so
@@ -68,6 +95,10 @@ async function buildProcurement(asOfDate, bypassCache = true) {
       fetched[key] = [];
       endpoints[key] = { name, ok: false, rows: 0, error: /404/.test(e.message) ? 'Not found (404) — endpoint is not published in Business Central under this name' : e.message.slice(0, 120) };
     }
+  }));
+  await Promise.all(Object.entries(SUPPORT_FEEDS).map(async ([key, [name, query]]) => {
+    try { fetched[key] = await cachedBc(name, bypassCache, query); }
+    catch (e) { fetched[key] = []; console.warn(`[procurement] ${name} unavailable: ${e.message.slice(0, 120)}`); }
   }));
 
   // `procYear` is shipped as the suggested/default year only — every entity below
@@ -177,15 +208,26 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     })),
   };
 
-  // Procurement spend — posted purchase-invoice lines, ETB, ex-VAT (`amount`). Zero-amount
+  // Procurement spend — posted purchase-invoice lines, ex-VAT (`amount`). Zero-amount
   // placeholder lines (blank type/vendor) are dropped. Vendor names aren't on this endpoint,
   // so they're resolved from the PO list (covers ~96% of spend by value); anything else
   // falls back to the vendor number in the UI.
-  const spendRows = fetched.spend.filter(r => r.amount !== 0 || r.vendorNo).map(r => ({
-    d: r.postingDate, doc: r.documentNo, vn: r.vendorNo, v: vendorName.get(r.vendorNo) || '',
-    t: (r.type || '').trim() || 'Other', pg: r.genProdPostingGroup || '', gl: r.no || '',
-    desc: r.description || '', amt: round2(r.amount), bu: r.globalDim2 || '',
-  }));
+  // `amount` is in the invoice's own currency; `cur` + `lcy` (the ETB equivalent, at the
+  // invoice's own posted rate) come from that invoice's vendor-ledger entry. Invoices with
+  // no ledger match (pre-go-live opening entries) are ETB.
+  const invFx = new Map();
+  fetched.invoiceCurrency.forEach(v => {
+    const cur = normCur(v.Currency_Code);
+    invFx.set(v.Document_No, { cur, rate: cur === 'ETB' || !v.Amount ? 1 : v.Amount_LCY / v.Amount });
+  });
+  const spendRows = fetched.spend.filter(r => r.amount !== 0 || r.vendorNo).map(r => {
+    const fx = invFx.get(r.documentNo) || { cur: 'ETB', rate: 1 };
+    return {
+      d: r.postingDate, doc: r.documentNo, vn: r.vendorNo, v: vendorName.get(r.vendorNo) || '',
+      t: (r.type || '').trim() || 'Other', pg: r.genProdPostingGroup || '', gl: r.no || '',
+      desc: r.description || '', cur: fx.cur, fcy: round2(r.amount), amt: round2(r.amount * fx.rate), bu: r.globalDim2 || '',
+    };
+  });
 
   // Budget vs commitments per budget name, each in its own currency (see budgetCurrency).
   const bud = fetched.budget;
@@ -224,10 +266,81 @@ async function buildProcurement(asOfDate, bypassCache = true) {
   // page can filter client-side. The pending-approval feed has no currency field of its own,
   // so it's looked up from the matching requisition.
   const trim = s => (s || '').trim();
+  const apByDoc = new Map();
+  [...fetched.approvals, ...fetched.ppvApprovals].forEach(a => { if (!apByDoc.has(a.documentNo)) apByDoc.set(a.documentNo, []); apByDoc.get(a.documentNo).push(a); });
+  const day = t => (t && !BC_BLANK_DATE.test(t) ? t.slice(0, 10) : null);
+  const ts = t => (t && !BC_BLANK_DATE.test(t) ? t.slice(0, 19) : null);
+
+  // Approval rounds for a document. BC approvals here are sequential: approver 1, then 2,
+  // then 3…, each entry's "sent" time being when the previous approver acted. So one
+  // request = a run of entries (in entry-number order) with rising sequence numbers; the
+  // sequence dropping back means the document was resubmitted (after a rejection or a
+  // cancellation) and a new round began. Each round: start (first entry sent), end (last
+  // entry acted on), and outcome.
+  const roundsOf = no => {
+    const list = [...(apByDoc.get(no) || [])].sort((a, b) => a.entryNo - b.entryNo);
+    const rounds = [];
+    let cur = null;
+    list.forEach(a => {
+      if (!cur || a.sequenceNo <= cur.lastSeq) { cur = { entries: [], lastSeq: 0 }; rounds.push(cur); }
+      cur.entries.push(a); cur.lastSeq = a.sequenceNo;
+    });
+    return rounds.map(r => {
+      const e = r.entries;
+      const has = st => e.some(a => a.status === st);
+      const outcome = has('Rejected') ? 'rejected'
+        : (has('Open') || has('Created')) ? 'pending'
+        : e.every(a => a.status === 'Approved') ? 'approved'
+        : 'canceled';
+      return {
+        start: e.map(a => ts(a.dateTimeSentForApproval)).filter(Boolean).sort()[0] || null,
+        end: e.map(a => ts(a.lastDateTimeModified)).filter(Boolean).sort().pop() || null,
+        outcome,
+      };
+    });
+  };
+  // Timing over a run of rounds:
+  //   sent  = first sent for approval (start of the approval stage)
+  //   appr  = final approval, when the last round was fully approved
+  //   pend  = the last round is still waiting on an approver; `waitFrom` = when it started
+  //   rej   = rounds that ended in a rejection
+  const timingOf = rounds => {
+    if (!rounds.length) return { sent: null, appr: null, pend: false, waitFrom: null, rej: 0 };
+    const last = rounds[rounds.length - 1];
+    return {
+      sent: rounds[0].start,
+      appr: last.outcome === 'approved' ? last.end : null,
+      pend: last.outcome === 'pending', waitFrom: last.outcome === 'pending' ? last.start : null,
+      rej: rounds.filter(r => r.outcome === 'rejected').length,
+    };
+  };
+  const approvalTiming = no => timingOf(roundsOf(no));
+  // When BC makes a requisition into a PO it copies the requisition's approval entries onto
+  // the PO (and deletes the requisition), so a PO made from a PR carries the PR's approval
+  // rounds first, then its own. Split there: PR = every round up to and including the first
+  // approved one, PO = the rounds after it. A PO with only one approval run is taken as
+  // its own approval (the PR side is then unknown — approved outside the workflow).
+  const poTiming = (no, fromPr) => {
+    const rounds = roundsOf(no);
+    const firstOk = rounds.findIndex(r => r.outcome === 'approved');
+    if (fromPr && firstOk >= 0 && firstOk < rounds.length - 1) {
+      return { pr: timingOf(rounds.slice(0, firstOk + 1)), po: timingOf(rounds.slice(firstOk + 1)) };
+    }
+    return { pr: null, po: timingOf(rounds) };
+  };
+
+  // Per requisition: `rej` = rounds rejected, `sent` = first sent for approval (day),
+  // `rel` = final approval (day, only for requisitions now Released) — the raised→released
+  // SLA endpoint.
+  const approvalInfo = (no, status) => {
+    const t = approvalTiming(no);
+    return { rej: t.rej, sent: day(t.sent), rel: status === 'Released' ? day(t.appr) : null };
+  };
   const prRows = fetched.requisitions.map(r => ({
     no: r.prNo, d: cleanDate(r.documentDate), od: cleanDate(r.orderDate), st: r.status,
     u: r.assignedUserId || '', v: trim(r.payToName), bu: r.globalDim2 || '', dim1: r.globalDim1 || '',
     cur: normCur(r.currencyCode), amt: round2(r.amount), desc: trim(r.postingDescription),
+    ...approvalInfo(r.prNo, r.status),
   }));
   const prCurrency = new Map(prRows.map(r => [r.no, r.cur]));
   const pendingRows = fetched.pendingPr.map(r => ({
@@ -235,6 +348,37 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     bu: r.globalDim2 || '', dim1: r.globalDim1 || '', cur: prCurrency.get(r.prNo) || 'ETB',
     amt: round2(r.amount), desc: trim(r.postingDescription),
   }));
+
+  // Procurement cycle — the three approval stages, one compact row per document. Each row:
+  // raised (document's own date), sent/appr/pend/waitFrom/rej (approvalTiming above).
+  // POs carry `pr` (the requisition they were made from) for the PR → PO timeline.
+  const prOfPo = new Map(fetched.orderLinks.filter(o => o.quoteNumber).map(o => [o.number, o.quoteNumber]));
+  const payeeKind = a => (!a ? 'none' : /^KFTV/i.test(a) ? 'vendor' : 'employee');
+  const cycle = {
+    loaded: { approvals: fetched.approvals.length > 0, ppvApprovals: fetched.ppvApprovals.length > 0, orderLinks: fetched.orderLinks.length > 0, ppv: fetched.ppv.length > 0 },
+    pr: prRows.map(r => ({ no: r.no, raised: r.d, st: r.st, desc: r.desc, ...approvalTiming(r.no) })),
+    // A requisition is deleted from BC once it's made into a PO, and its approval rounds
+    // are copied onto the PO — poTiming splits them back into the PR part (prSent/prAppr)
+    // and the PO's own approval.
+    po: pos.map(r => {
+      const pr = prOfPo.get(r.no) || '';
+      const t = poTiming(r.no, !!pr);
+      return {
+        no: r.no, pr, raised: r.od, st: r.st, v: r.v, cur: r.cur, amt: r.amt, ...t.po,
+        prSent: t.pr?.sent || null, prAppr: t.pr?.appr || null, prRej: t.pr?.rej || 0,
+      };
+    }),
+    pv: fetched.ppv.map(v => {
+      const cur = normCur(v.currencyCode);
+      const amt = round2(v.totalPaymentAmount);
+      return {
+        no: v.voucherNo, raised: cleanDate(v.voucherDate), st: v.status, payTo: trim(v.payTo), acct: v.accountNo || '',
+        kind: payeeKind(v.accountNo), cur, rate: cur === 'ETB' ? 1 : v.exchangeRate || 0, amt,
+        etb: round2(cur === 'ETB' ? amt : amt * (v.exchangeRate || 0)), desc: trim(v.paymentNarration).slice(0, 80),
+        ...approvalTiming(v.voucherNo),
+      };
+    }),
+  };
 
   // Purchases outside contract. A PO line counts as "on contract" only if it references a
   // blanket order (the framework-agreement document in Business Central); every other line is
@@ -306,9 +450,10 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     po: { rows: pos },
     variance,
     commitments,
-    spend: { rows: spendRows },
+    spend: { rows: spendRows, currencyLoaded: fetched.invoiceCurrency.length > 0 },
     budget: { budgets },
-    requisitions: { count: prRows.length, rows: prRows },
+    requisitions: { count: prRows.length, rows: prRows, approvalsLoaded: fetched.approvals.length > 0 },
+    cycle,
     pendingPr: { count: pendingRows.length, rows: pendingRows },
     offContract,
   };

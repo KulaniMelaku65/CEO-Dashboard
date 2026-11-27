@@ -175,10 +175,20 @@ function applyPeriod(proc, year, monthSet) {
   return {
     ...proc,
     po: { rows: poRows },
-    spend: { rows: spendRows },
+    spend: { ...proc.spend, rows: spendRows },
     requisitions: { ...proc.requisitions, rows: reqRows, count: reqRows.length },
     pendingPr: { ...proc.pendingPr, rows: pendRows, count: pendRows.length },
     vendorDelivery: { ...proc.vendorDelivery, rows: vdRows, count: vdRows.length },
+    // Cycle-time documents scoped by the date each was raised. `cycleAll` keeps the
+    // unfiltered set, so a requisition raised in the period can still be joined to a PO
+    // created after the period ends (PR → PO timeline).
+    cycle: proc.cycle && {
+      ...proc.cycle,
+      pr: filterRows(proc.cycle.pr || [], 'raised', year, monthSet),
+      po: filterRows(proc.cycle.po || [], 'raised', year, monthSet),
+      pv: filterRows(proc.cycle.pv || [], 'raised', year, monthSet),
+    },
+    cycleAll: proc.cycle,
     commitments: rebuildCommitments(filterRows(proc.commitments?.rows || [], 'date', year, monthSet)),
     variance: rebuildVariance(filterRows(proc.variance?.rows || [], 'date', year, monthSet), proc.variance?.foreign),
     offContract: rebuildOffContract(filterRows(proc.offContract?.rows || [], 'date', year, monthSet), proc.offContract?.foreign),
@@ -250,12 +260,16 @@ export function PageHeader({ category, title, subtitle, asOf }) {
   )
 }
 
-// Same solid-navy header + dark zebra rows as the Financial/Aging drilldowns.
-export function DrillTable({ columns, rows, emptyLabel, maxHeight }) {
+// Theme-aware header + zebra rows, same as the Financial/Aging drilldowns.
+// `minWidth` (default 520px) is the width below which the table scrolls sideways — pass 0
+// for a narrow panel (e.g. a 1/3-width column) so it fits instead of needing a scrollbar.
+// Columns: `align: 'left'` for text; the first left column is bold, later ones (vendor,
+// description…) are regular weight unless `bold: true`. `wrap: true` lets long text wrap.
+export function DrillTable({ columns, rows, emptyLabel, maxHeight, minWidth = 520 }) {
   if (!rows.length) return <p className="text-xs text-muted py-6 text-center">{emptyLabel || 'No data'}</p>
   return (
     <div className="overflow-auto -mx-5 px-5" style={maxHeight ? { maxHeight } : undefined}>
-      <table className="w-full text-sm min-w-[520px]">
+      <table className="w-full text-sm" style={{ minWidth: minWidth || undefined }}>
         <thead className="sticky top-0">
           <tr style={{ background: 'var(--tbl-head-bg)', borderBottom: '1px solid var(--tbl-line)' }}>
             {columns.map(c => (
@@ -266,10 +280,10 @@ export function DrillTable({ columns, rows, emptyLabel, maxHeight }) {
         <tbody>
           {rows.map((r, i) => (
             <tr key={i} style={{ background: i % 2 === 0 ? ROW_BG.even : ROW_BG.odd }}>
-              {columns.map(c => (
+              {columns.map((c, ci) => (
                 <td
                   key={c.key}
-                  className={`py-2 px-3 text-xs ${c.align === 'left' ? 'text-left font-bold text-ink' : 'text-right font-semibold'} ${c.wrap ? '' : 'whitespace-nowrap'}`}
+                  className={`py-2 px-3 text-xs ${c.align === 'left' ? `text-left text-ink ${(c.bold ?? ci === 0) ? 'font-bold' : 'font-medium'}` : 'text-right font-semibold'} ${c.wrap ? '' : 'whitespace-nowrap'}`}
                   style={c.align === 'left' ? undefined : { color: c.color ? c.color(r) : 'var(--tbl-fg)' }}
                 >
                   {c.format ? c.format(r[c.key], r) : r[c.key]}

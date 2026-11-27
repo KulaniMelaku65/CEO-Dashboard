@@ -44,13 +44,13 @@ function Body({ proc, data }) {
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <Kpi label="Pending approval" value={fmtInt(rows.length)} accent={ORANGE} />
         <Kpi label="Value (ETB)" value={fmtMoney(sumBy(etb, r => r.amt))} sub={`${fmtInt(noAmount.length)} with no amount entered`} accent={NAVY} />
-        <Kpi label="Average wait" value={`${Math.round(avgAge)} days`} sub={`Oldest ${oldest} days`} accent={BLUE} />
-        <Kpi label="Waiting over 14 days" value={fmtInt(over14.length)} sub={fmtMoney(sumBy(over14.filter(r => r.cur === 'ETB'), r => r.amt))} accent={RED} />
+        <Kpi label="Average wait" value={`${Math.round(avgAge)} days`} sub={`Oldest ${oldest} days · calendar days`} accent={BLUE} />
+        <Kpi label="Waiting over 14 calendar days" value={fmtInt(over14.length)} sub={fmtMoney(sumBy(over14.filter(r => r.cur === 'ETB'), r => r.amt))} accent={RED} />
         <Kpi label="Requesters" value={fmtInt(new Set(rows.map(r => r.u)).size)} accent={NAVY} />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <Panel title="How long they've been waiting" subtitle="Days since document date">
+        <Panel title="How long they've been waiting" subtitle="Calendar days (weekends and holidays included) since the requisition's document date">
           <ResponsiveContainer width="100%" height={250}>
             <BarChart data={byAge} margin={{ top: 20, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid stroke={GRID_STROKE} vertical={false} />
@@ -97,10 +97,10 @@ function Body({ proc, data }) {
             { key: 'no', label: 'PR', align: 'left' },
             { key: 'v', label: 'Payee', align: 'left', format: v => truncateLabel(v, 28) },
             { key: 'u', label: 'Requester' },
-            { key: 'bu', label: 'Business unit', format: v => truncateLabel(buName(v), 18) },
+            { key: 'bu', label: 'Business unit', align: 'left', format: v => truncateLabel(buName(v), 22) },
             { key: 'd', label: 'Doc date', format: fmtDay },
-            { key: 'age', label: 'Waiting (days)', color: r => (r.age > 30 ? RED : r.age > 14 ? ORANGE : 'var(--tbl-fg)') },
-            { key: 'desc', label: 'Description', format: v => truncateLabel(v, 32) },
+            { key: 'age', label: 'Waiting (calendar days)', color: r => (r.age > 30 ? RED : r.age > 14 ? ORANGE : 'var(--tbl-fg)') },
+            { key: 'desc', label: 'Description', align: 'left', format: v => truncateLabel(v, 32) },
             { key: 'amt', label: 'Amount', format: (v, r) => (v ? `${r.cur} ${Math.round(v).toLocaleString()}` : '—') },
           ]}
         />
