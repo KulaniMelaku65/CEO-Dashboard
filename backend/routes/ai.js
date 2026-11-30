@@ -21,6 +21,49 @@ function dbRow(provider) {
   }
 }
 
+// ── Upstream errors ─────────────────────────────────────────────────────────────────
+// A provider rejecting the request used to surface only as a generic "AI service returned
+// an error." — the real reason (no credit, bad key, unknown model…) was only in the server
+// log. These turn it into a plain-language reason the chat can show to admins.
+const PROVIDER_NAMES = { gemini: 'Gemini', openai: 'ChatGPT (OpenAI)', groq: 'Groq', claude: 'Claude' };
+
+function upstreamError(provider, status, detail) {
+  let message = '', code = '';
+  try {
+    const j = JSON.parse(detail);
+    const e = j.error || j;
+    message = e.message || '';
+    code = e.code || e.type || e.status || '';
+  } catch { message = detail || ''; }
+  return { type: 'error', provider, status, code: String(code), message: String(message).slice(0, 300) };
+}
+
+// Plain-language explanation of an upstream error, with what to do about it.
+function explainUpstream(err) {
+  const name = PROVIDER_NAMES[err.provider] || err.provider;
+  const text = `${err.code} ${err.message}`.toLowerCase();
+  if (err.status === 401 || /invalid.*(api.?key|x-api-key)|incorrect api key|api key not valid|authentication/.test(text))
+    return `${name} rejected the API key (${err.status}). The key is wrong, revoked, or was pasted with extra characters — save a fresh key in Admin — Users & Access.`;
+  if (/insufficient_quota|quota|billing|credit balance/.test(text))
+    return `${name} says the account has no API credit (${err.status} ${err.code || 'quota'}). API usage is billed separately from a ChatGPT/Claude subscription — add credit in the provider's billing settings.`;
+  if (err.status === 429)
+    return `${name} is rate-limiting requests (429). Wait a minute and try again, or raise the account's rate limit.`;
+  if (err.status === 404 || /model_not_found|does not exist|not found/.test(text))
+    return `${name} doesn't recognise the model (${err.status}). Clear the model override in Admin — Users & Access to use the default, or enter a valid model name.`;
+  if (err.status === 403)
+    return `${name} refused access (403) — the key's project or organisation isn't allowed to use this model or API.`;
+  if (err.status >= 500)
+    return `${name} is having a problem on its side (${err.status}). Try again shortly.`;
+  return `${name} returned an error (${err.status}).`;
+}
+
+// The server couldn't reach the provider at all (DNS, firewall, proxy, TLS).
+function explainNetwork(e, provider) {
+  const name = PROVIDER_NAMES[provider] || provider;
+  const code = e.cause?.code || e.code || '';
+  return `The server couldn't reach ${name}${code ? ` (${code})` : ''} — outbound internet access from the server to the provider's API is likely blocked by a firewall or proxy.`;
+}
+
 // ── Agent loop (docs/agentic-ai-roadmap.md, layer 1) ─────────────────────────────────
 // Each provider's callX() makes ONE upstream request and returns a normalized shape:
 //   { type: 'text', content }                                        — final answer
@@ -67,7 +110,7 @@ async function callGemini(messages, apiKey, modelOverride, tools, nativeHistory)
   if (!upstream.ok) {
     const detail = (await upstream.text()).slice(0, 300);
     console.error('Gemini error:', upstream.status, detail);
-    return null;
+    return upstreamError('gemini', upstream.status, detail);
   }
   const j = await upstream.json();
   const parts = j.candidates?.[0]?.content?.parts || [];
@@ -108,7 +151,7 @@ async function callOpenAiCompatible(url, defaultModel, messages, apiKey, modelOv
   if (!upstream.ok) {
     const detail = (await upstream.text()).slice(0, 300);
     console.error(`${url} error:`, upstream.status, detail);
-    return null;
+    return upstreamError(url.includes('groq.com') ? 'groq' : 'openai', upstream.status, detail);
   }
   const j = await upstream.json();
   const message = j.choices?.[0]?.message;
@@ -160,7 +203,7 @@ async function callClaude(messages, apiKey, modelOverride, tools, nativeHistory)
   if (!upstream.ok) {
     const detail = (await upstream.text()).slice(0, 300);
     console.error('Claude error:', upstream.status, detail);
-    return null;
+    return upstreamError('claude', upstream.status, detail);
   }
   const j = await upstream.json();
   const toolUses = (j.content || []).filter(b => b.type === 'tool_use');
@@ -223,7 +266,7 @@ async function runAgentLoop(messages, resolved, user) {
   let nativeHistory = null;
   for (let i = 0; i < MAX_TOOL_ITERATIONS; i++) {
     const out = await provider.call(messages, resolved.apiKey, resolved.model, TOOLS, nativeHistory);
-    if (!out) return null;
+    if (!out || out.type === 'error') return out || null;
     if (out.type === 'text') return { choices: [{ message: { role: 'assistant', content: out.content } }] };
 
     const results = await Promise.all(out.calls.map(c => runTool(c.name, c.args, user)));
@@ -242,13 +285,21 @@ router.post('/chat', requireAuth, async (req, res) => {
   if (!resolved)
     return res.status(503).json({ error: 'AI service not configured.' });
 
+  // Admins get the specific reason (and what to fix); everyone else keeps the generic
+  // message, since the fix is an admin setting anyway.
+  const isAdmin = !!req.user?.isAdmin;
+  const reply = (status, generic, specific) =>
+    res.status(status).json({ error: isAdmin && specific ? specific : generic });
   try {
     const result = await runAgentLoop(messages, resolved, req.user);
-    if (!result) return res.status(502).json({ error: 'AI service returned an error.' });
+    if (!result) return reply(502, 'AI service returned an error.');
+    if (result.type === 'error') return reply(502, 'AI service returned an error.', explainUpstream(result));
     res.json(result);
   } catch (e) {
-    console.error('AI proxy error:', e.message);
-    res.status(500).json({ error: 'Server error.' });
+    const network = e.name === 'TypeError' && /fetch failed/i.test(e.message);
+    console.error('AI proxy error:', e.message, e.cause?.code || '');
+    reply(network ? 502 : 500, network ? 'AI service is unreachable.' : 'Server error.',
+      network ? explainNetwork(e, resolved.name) : `Server error: ${e.message}`);
   }
 });
 

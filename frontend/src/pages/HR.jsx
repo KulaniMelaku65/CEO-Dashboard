@@ -13,6 +13,10 @@ const FEMALE_COLOR = '#12707F'
 const AXIS_COLOR   = 'var(--chart-axis)'
 const GRID_COLOR   = 'var(--chart-grid)'
 const TOOLTIP_STYLE = { fontSize: 11, borderRadius: 8, border: '1px solid rgba(255,255,255,0.15)', background: '#0A3A46', color: '#fff' } // retheme-skip
+// Fixed light text in the dark tooltip — otherwise each row takes its bar's colour,
+// which is unreadable for grey/dark series.
+const TOOLTIP_LABEL = { color: '#FFFFFF', fontWeight: 700 }
+const TOOLTIP_ITEM  = { color: '#E6F0F3' }
 
 const fmtM = (n) => {
   if (n == null || isNaN(n)) return '—'
@@ -59,7 +63,7 @@ function MiniDonut({ data, size = 140 }) {
              dataKey="value" paddingAngle={3}>
           {data.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
         </Pie>
-        <Tooltip formatter={(v, n) => [v, n]} contentStyle={TOOLTIP_STYLE} />
+        <Tooltip formatter={(v, n) => [v, n]} contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM} />
       </PieChart>
       <div className="space-y-2 min-w-0">
         {data.map((d, i) => (
@@ -352,7 +356,7 @@ export default function HR({ data }) {
                      dataKey="value" nameKey="name" paddingAngle={3}>
                   {filteredGenderData.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
                 </Pie>
-                <Tooltip formatter={(v, n) => [v, n]} contentStyle={TOOLTIP_STYLE} />
+                <Tooltip formatter={(v, n) => [v, n]} contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM} />
               </PieChart>
               <div className="space-y-2.5">
                 {filteredGenderData.map((g, i) => (

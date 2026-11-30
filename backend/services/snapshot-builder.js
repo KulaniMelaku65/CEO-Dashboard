@@ -546,6 +546,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   // the CoA Total-Accounts account 9598 itself (resolveRow's 'Total Accounts' branch).
   // Empty here; falls back to the crude finCosts range (finA/finB) if unresolved.
   let MGT_FIN = new Set();
+  // Depreciation (schedule row 9299 "Total Depreciation") — same "Total Accounts" pattern
+  // as MGT_FIN, resolved below. Empty here; falls back to CONFIG.ranges.depAmort if unresolved.
+  let MGT_DA = new Set();
 
   // FS-IFRS 18 equivalents — a second account schedule added alongside M-MGT-RPT for the
   // new IFRS 18 income-statement presentation (its Total OPEX folds in Office Shared
@@ -685,6 +688,12 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       if (rowMap['9598']?.Totaling) {
         const finExpanded = resolveRow(rowMap, '9598', new Set());
         if (finExpanded.size > 0) MGT_FIN = finExpanded;
+      }
+
+      // Depreciation (RowNo 9299): same "Total Accounts" pattern as Financial Costs above.
+      if (rowMap['9299']?.Totaling) {
+        const daExpanded = resolveRow(rowMap, '9299', new Set());
+        if (daExpanded.size > 0) MGT_DA = daExpanded;
       }
 
       // OPEX (RowNo 30000): all tokens in the Totaling are RowNos — resolve via rowMap
@@ -894,7 +903,11 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   // Total OPEX. Confirmed against BC's live KFT_MGT_RPT_Lines row definitions.
   const mgtOffice8341A = sumAccts(actuals, new Set(['8341']));
   const mgtEbA = mgtGpA - mgtTotOpexA - mgtOffice8341A;
-  const mgtNetA     = mgtEbA - daA - mgtFinA;
+  // Depreciation: schedule-resolved (MGT_DA, row 9299) when available, same fallback
+  // convention as mgtFinA above — matches BC's own row 50000 "Net Profit" exactly rather
+  // than approximating it with the hardcoded CONFIG.ranges.depAmort account list.
+  const mgtDaA      = MGT_DA.size > 0 ? sumAccts(actuals, MGT_DA) : daA;
+  const mgtNetA     = mgtEbA - mgtDaA - mgtFinA;
   const ytdGPMgn    = mgtRevA ? parseFloat((mgtGpA / mgtRevA * 100).toFixed(1)) : null;
   const ytdEBMgn    = mgtRevA ? parseFloat((mgtEbA / mgtRevA * 100).toFixed(1)) : null;
 
@@ -1106,6 +1119,13 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     if (a === '8341') { officeBMonth[mi] += amt; return; }
     if (MGT_OPEX.has(a)) opBMonth[mi] += amt;
   });
+  // Depreciation & amortisation budget per month (CoA 9210-9299, schedule row 9299) — only
+  // needed for Net Profit (= EBITDA − Depreciation − Financial Costs, M-MGT-RPT row 50000).
+  const daBMonth = Array(12).fill(0);
+  budgets.forEach(x => {
+    if (!x.budgetDate || !inRange(String(x.accountNo), CONFIG.ranges.depAmort)) return;
+    daBMonth[new Date(x.budgetDate).getUTCMonth()] += Math.abs(num(x.amount));
+  });
   const gpBMonth      = revBMonth.map((v, i) => v - cosBMonth[i]);
   const totOpexBMonth = salBMonth.map((v, i) => v + opBMonth[i]);
   const ebBMonth      = gpBMonth.map((v, i) => v - totOpexBMonth[i] - officeBMonth[i]);
@@ -1152,7 +1172,11 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     if (MGT_COS.has(a)) { bumpDimMap(dimActualMap, mi, vc, bu, 'cos', amt); return; }
     if (MGT_SAL.has(a)) { bumpDimMap(dimActualMap, mi, vc, bu, 'sal', amt); return; }
     if (MGT_FIN.has(a)) { bumpDimMap(dimActualMap, mi, vc, bu, 'fin', amt); return; }
-    if (MGT_OPEX.has(a)) bumpDimMap(dimActualMap, mi, vc, bu, 'opex', amt);
+    if (MGT_OPEX.has(a)) { bumpDimMap(dimActualMap, mi, vc, bu, 'opex', amt); return; }
+    // Not part of Total OPEX, but BC's EBITDA subtracts 8341 and Net Profit subtracts
+    // depreciation — see mgtOffice8341A / mgtNetA.
+    if (a === '8341') { bumpDimMap(dimActualMap, mi, vc, bu, 'office', amt); return; }
+    if (inRange(a, CONFIG.ranges.depAmort)) bumpDimMap(dimActualMap, mi, vc, bu, 'da', amt);
   });
   // Same M-MGT-RPT schedule account sets as dimActualMap just above, not CONFIG.ranges —
   // otherwise Financial Performance's VC/BU-filtered "vs budget" figures mismatch the
@@ -1169,7 +1193,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     if (MGT_COS.has(a)) { bumpDimMap(dimBudgetMap, mi, vc, bu, 'cos', amt); return; }
     if (MGT_SAL.has(a)) { bumpDimMap(dimBudgetMap, mi, vc, bu, 'sal', amt); return; }
     if (MGT_FIN.has(a)) { bumpDimMap(dimBudgetMap, mi, vc, bu, 'fin', amt); return; }
-    if (MGT_OPEX.has(a)) bumpDimMap(dimBudgetMap, mi, vc, bu, 'opex', amt);
+    if (MGT_OPEX.has(a)) { bumpDimMap(dimBudgetMap, mi, vc, bu, 'opex', amt); return; }
+    if (a === '8341') { bumpDimMap(dimBudgetMap, mi, vc, bu, 'office', amt); return; }
+    if (inRange(a, CONFIG.ranges.depAmort)) bumpDimMap(dimBudgetMap, mi, vc, bu, 'da', amt);
   });
   const mapToDimRows = (map) => Object.entries(map).map(([k, amt]) => {
     const [mi, vc, bu, metric] = k.split('|');
@@ -1254,7 +1280,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     { name: 'Expenses',        budget: toM(totOpexBYTD), actual: toM(mgtTotOpexA), higherIsBetter: false },
     { name: 'Financial Costs', budget: toM(finB),        actual: toM(mgtFinA),     higherIsBetter: false },
     { name: 'EBITDA',          budget: toM(ebBYTD),      actual: toM(mgtEbA),      higherIsBetter: true  },
-    { name: 'EBITDA Margin %', budget: revBYTD ? +(ebBYTD / revBYTD * 100).toFixed(1) : null, actual: ytdEBMgn, higherIsBetter: true, isPercent: true }
+    { name: 'EBITDA Margin %', budget: revBYTD ? +(ebBYTD / revBYTD * 100).toFixed(1) : null, actual: ytdEBMgn, higherIsBetter: true, isPercent: true },
+    // M-MGT-RPT row 50000: EBITDA − Depreciation (9299) − Financial Costs (9598).
+    { name: 'Net Profit',      budget: toM(ebBYTD - ytdSum(daBMonth) - finB), actual: toM(mgtNetA), higherIsBetter: true }
   ];
 
   budgetActual.monthlyLines = Array(12).fill(null).map((_, i) => [
@@ -1266,7 +1294,8 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     { name: 'Expenses',        budget: toM(totOpexBMonth[i]),  actual: mOpex(i), higherIsBetter: false },
     { name: 'Financial Costs', budget: toM(finBMonth[i]),      actual: mFin(i),  higherIsBetter: false },
     { name: 'EBITDA',          budget: toM(ebBMonth[i]),       actual: mEB(i),   higherIsBetter: true  },
-    { name: 'EBITDA Margin %', budget: revBMonth[i] ? +(ebBMonth[i] / revBMonth[i] * 100).toFixed(1) : null, actual: mEBMgn(i), higherIsBetter: true, isPercent: true }
+    { name: 'EBITDA Margin %', budget: revBMonth[i] ? +(ebBMonth[i] / revBMonth[i] * 100).toFixed(1) : null, actual: mEBMgn(i), higherIsBetter: true, isPercent: true },
+    { name: 'Net Profit',      budget: toM(ebBMonth[i] - daBMonth[i] - finBMonth[i]), actual: mNet(i), higherIsBetter: true }
   ]);
 
   // Per-month line-item drilldowns (Revenue by Line, Cost of Sales by Line, Expenses by
@@ -1391,6 +1420,7 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     const mEB18   = i => hasData18(i) ? toM(-revM18[i] - cosM18[i] - salM18[i] - opM18[i]) : null;
     const mGPMgn18 = i => mRev18(i) ? parseFloat((mGP18(i) / mRev18(i) * 100).toFixed(1)) : null;
     const mEBMgn18 = i => mRev18(i) ? parseFloat((mEB18(i) / mRev18(i) * 100).toFixed(1)) : null;
+    const mNet18   = i => hasData18(i) ? toM(-revM18[i] - cosM18[i] - salM18[i] - opM18[i] - daM[i] - finM18[i]) : null;
 
     const lastDataM18 = Array.from({ length: 12 }, (_, i) => i).reverse().find(i => hasData18(i)) ?? lm;
     const ytdSum18 = arr => arr.slice(0, lastDataM18 + 1).reduce((s, v) => s + v, 0);
@@ -1406,7 +1436,9 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       { name: 'Expenses',        label: 'Total OPEX',                        budget: toM(totOpexBYTD18), actual: toM(mgtTotOpexA18), higherIsBetter: false },
       { name: 'Financial Costs', label: 'Total Other Financial Costs',       budget: toM(finB),          actual: toM(mgtFinA18),     higherIsBetter: false },
       { name: 'EBITDA',          label: 'EBITDA',                            budget: toM(ebBYTD18),      actual: toM(mgtEbA18),      higherIsBetter: true  },
-      { name: 'EBITDA Margin %', label: 'EBITDA Margin %',                   budget: revBYTD18 ? +(ebBYTD18 / revBYTD18 * 100).toFixed(1) : null, actual: ytdEBMgn18, higherIsBetter: true, isPercent: true }
+      { name: 'EBITDA Margin %', label: 'EBITDA Margin %',                   budget: revBYTD18 ? +(ebBYTD18 / revBYTD18 * 100).toFixed(1) : null, actual: ytdEBMgn18, higherIsBetter: true, isPercent: true },
+      // Same formula as the Net Margin ratio below: EBITDA − Depreciation − Financial Costs.
+      { name: 'Net Profit',      label: 'Net Profit',                        budget: toM(ebBYTD18 - ytdSum18(daBMonth) - finB), actual: toM(mgtEbA18 - mgtDepreciation18 - mgtFinA18), higherIsBetter: true }
     ];
 
     budgetActualIfrs18.monthlyLines = Array(12).fill(null).map((_, i) => [
@@ -1418,7 +1450,8 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       { name: 'Expenses',        budget: toM(totOpexBMonth[i]),  actual: mOpex18(i), higherIsBetter: false },
       { name: 'Financial Costs', budget: toM(finBMonth[i]),      actual: mFin18(i),  higherIsBetter: false },
       { name: 'EBITDA',          budget: toM(ebBMonth[i]),       actual: mEB18(i),   higherIsBetter: true  },
-      { name: 'EBITDA Margin %', budget: revBMonth[i] ? +(ebBMonth[i] / revBMonth[i] * 100).toFixed(1) : null, actual: mEBMgn18(i), higherIsBetter: true, isPercent: true }
+      { name: 'EBITDA Margin %', budget: revBMonth[i] ? +(ebBMonth[i] / revBMonth[i] * 100).toFixed(1) : null, actual: mEBMgn18(i), higherIsBetter: true, isPercent: true },
+      { name: 'Net Profit',      budget: toM(ebBMonth[i] - daBMonth[i] - finBMonth[i]), actual: mNet18(i), higherIsBetter: true }
     ]);
 
     budgetActualIfrs18.monthlyLineDrilldowns = Array(12).fill(null).map((_, mi) => {
@@ -1455,7 +1488,8 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       if (MGT_COS_I18.has(a)) { bumpDimMap(dimActualMap18, mi, vc, bu, 'cos', amt); return; }
       if (MGT_SAL_I18.has(a)) { bumpDimMap(dimActualMap18, mi, vc, bu, 'sal', amt); return; }
       if (MGT_FIN_I18.has(a)) { bumpDimMap(dimActualMap18, mi, vc, bu, 'fin', amt); return; }
-      if (inRange(a, CONFIG.ranges.opexA) || inRange(a, CONFIG.ranges.opexB)) bumpDimMap(dimActualMap18, mi, vc, bu, 'opex', amt);
+      if (inRange(a, CONFIG.ranges.opexA) || inRange(a, CONFIG.ranges.opexB)) { bumpDimMap(dimActualMap18, mi, vc, bu, 'opex', amt); return; }
+      if (inRange(a, CONFIG.ranges.depAmort)) bumpDimMap(dimActualMap18, mi, vc, bu, 'da', amt);
     });
     budgetActualIfrs18.dimActual = mapToDimRows(dimActualMap18);
     budgetActualIfrs18.dimBudget = mapToDimRows(dimBudgetMap);
@@ -3872,9 +3906,18 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   }
 
   const disbursementsYTD = toM(Math.abs(A('disbursements')));
+  // Same accounts per calendar month (index 0 = Jan, same month bucketing as revM etc.
+  // above) so the Executive Overview's period filter can show disbursements for any
+  // selected months, not just the YTD total.
+  const disbM = Array(12).fill(0);
+  actuals.forEach(x => {
+    if (!inRange(String(x.accountNo), CONFIG.ranges.disbursements) || !x.postingDate) return;
+    disbM[new Date(x.postingDate).getUTCMonth()] += num(x.amount);
+  });
 
   const lending = {
     disbursementsYTD,
+    disbursementsMonthly: disbM.map(v => toM(Math.abs(v))),
   };
 
   // Superset charts — fetched daily alongside BC, stored in SQLite

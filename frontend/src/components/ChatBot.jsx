@@ -138,9 +138,17 @@ function summarizeProcurement(p) {
   }
 }
 
+// Page context is now a short supplement, not the main data source: the backend's lookup
+// tools (services/ai-tools.js + ai-tools-domain.js — Finance, HR, employee cost,
+// procurement, aging, tax, collections, KPIs) fetch exactly the figures a question needs,
+// for any month and from any page. The old 20,000-character page dump made requests
+// overflow the provider's token limit ("AI service returned an error") and was cut off
+// mid-JSON, so answers were guessed from fragments.
+const CONTEXT_CHARS = 3000
 function buildContext(data, pageId) {
   if (pageId?.startsWith('procurement')) {
-    return JSON.stringify({ asOf: data?.asOf, procurement: summarizeProcurement(data?.procurement) }).slice(0, 20000)
+    // get_procurement_summary covers this page; keep only the data-quality caveats.
+    return JSON.stringify({ asOf: data?.asOf, procurementCaveats: summarizeProcurement(data?.procurement)?.caveats }).slice(0, CONTEXT_CHARS)
   }
   // Group KPI Dashboard + department pages aren't backed by this snapshot at all (see the
   // kpiBlock fetch below) — falling through to the Object.keys(data) default here would
@@ -151,8 +159,12 @@ function buildContext(data, pageId) {
   const keys = PAGE_DATA_KEYS[pageId] || Object.keys(data || {})
   const relevant = { asOf: data?.asOf }
   keys.forEach(k => { if (data?.[k] !== undefined) relevant[k] = stripHeavy(data[k]) })
-  return JSON.stringify(relevant).slice(0, 20000)
+  return JSON.stringify(relevant).slice(0, CONTEXT_CHARS)
 }
+
+// Only the most recent turns are resent each time — long chats otherwise grow every
+// request until it hits the token limit.
+const HISTORY_TURNS = 10
 
 // Common question words stripped out before name-matching — without this, asking
 // "what does John cost" treats "what"/"does"/"cost" as name fragments too, which
@@ -293,10 +305,11 @@ export default function ChatBot({ data, pageId, pageLabel }) {
         kpiBlock = `\nThe user is on a department KPI page (departmentId: "${pageId}") — use get_kpi_department with this departmentId for KPI questions about it.`
       }
       const employeeBlock = buildEmployeeBlock(findEmployeeMatches(text, data), data)
-      const system = `You are an executive dashboard assistant for Kifiya Financial Technology. Be concise.
-The user is currently viewing the "${pageLabel || 'dashboard'}" page — prioritize that page's data when answering.
-Current data snapshot: ${buildContext(data, pageId)}${overridesBlock}${kpiBlock}${employeeBlock}`
-      const r = await ai.chat([{ role: 'system', content: system }, ...next])
+      const system = `You are an executive dashboard assistant for Kifiya Financial Technology. Be concise and give figures with their units and period.
+Answer questions about any area of the business — finance (P&L, revenue, EBITDA, budget, business lines, balance sheet, cashflow, collections, disbursements, aging, tax), HR (headcount, joiners, leavers, turnover), employee/payroll cost, procurement (spend, POs, requisitions, approvals, cycle time) and department KPIs — whichever page the user is on.
+Always look figures up with the provided tools rather than guessing or saying the data isn't available; pass the month (YYYY-MM) or year the user mentions. Data is as of ${data?.asOf || 'the latest sync'}; if a tool says a period isn't available, say so plainly. Never invent numbers.
+The user is currently viewing the "${pageLabel || 'dashboard'}" page. Short excerpt of that page's data (may be incomplete — use tools for anything specific): ${buildContext(data, pageId)}${overridesBlock}${kpiBlock}${employeeBlock}`
+      const r = await ai.chat([{ role: 'system', content: system }, ...next.slice(-HISTORY_TURNS)])
       const j = await r.json()
       const reply = j.choices?.[0]?.message?.content || j.error || 'No response.'
       setMessages(m => [...m, { role: 'assistant', content: reply }])
