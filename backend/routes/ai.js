@@ -84,7 +84,15 @@ function toGeminiContents(messages) {
 
 function toGeminiTools(tools) {
   if (!tools?.length) return undefined;
-  return [{ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: t.parameters })) }];
+  return [{ functionDeclarations: tools.map(t => {
+    // Gemini rejects an OBJECT schema with empty `properties` (the shape every no-argument
+    // tool here uses, e.g. get_tax_summary) with a 400 — its own convention for a no-arg
+    // function is to omit `parameters` entirely. OpenAI/Groq/Claude all accept
+    // {type:'object', properties:{}} fine, so this is adapted here rather than in the
+    // tool definitions themselves, which stay correct for those three providers.
+    const hasProps = t.parameters?.properties && Object.keys(t.parameters.properties).length > 0;
+    return { name: t.name, description: t.description, parameters: hasProps ? t.parameters : undefined };
+  }) }];
 }
 
 async function callGemini(messages, apiKey, modelOverride, tools, nativeHistory) {
