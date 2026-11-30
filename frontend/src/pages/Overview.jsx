@@ -87,9 +87,9 @@ function OverviewKpi({ label, value, icon, accent, actual, budget, lowerIsBetter
           <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--tbl-row-sub)' }}>
             <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(Math.max(pct, 0), 100)}%`, background: tone }} />
           </div>
-          <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px]">
-            <span className="font-bold" style={{ color: tone }}>{fmtPct(pct)} of budget</span>
-            <span className="text-muted font-medium truncate">Budget ETB {fmtETB(budget)}</span>
+          <div className="mt-1.5 text-[11px] space-y-0.5">
+            <div className="font-bold whitespace-nowrap" style={{ color: tone }}>{fmtPct(pct)} of budget</div>
+            <div className="text-muted font-medium whitespace-nowrap">Budget ETB {fmtETB(budget)}</div>
           </div>
         </div>
       )}
