@@ -28,7 +28,7 @@ import BalanceSheet from './pages/BalanceSheet.jsx'
 import CashFlow from './pages/CashFlow.jsx'
 import Tax from './pages/Tax.jsx'
 import Aging from './pages/Aging.jsx'
-import Procurement from './pages/Procurement.jsx'
+import ProcurementKpiSummary from './pages/procurement/KpiSummary.jsx'
 import { PROCUREMENT_PAGE_COMPONENTS } from './pages/procurement/index.jsx'
 import KpiOverview from './pages/KpiOverview.jsx'
 import { KPI_PAGE_COMPONENTS } from './pages/kpi/index.jsx'
@@ -44,7 +44,7 @@ const PAGE_COMPONENTS = {
   hr: HR, 'hr-summary': PeopleHRSummary, 'employee-cost': EmployeeCost,
   'employee-cost-detail': EmployeeCostDetail, 'employee-cost-variance': EmployeeCostVariance,
   'hr-page-review': HRPageReview, 'department-overrides': DepartmentOverrides,
-  procurement: Procurement, ...PROCUREMENT_PAGE_COMPONENTS,
+  procurement: ProcurementKpiSummary, ...PROCUREMENT_PAGE_COMPONENTS,
   'kpi-dashboard': KpiOverview, ...KPI_PAGE_COMPONENTS,
 }
 
