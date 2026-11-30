@@ -14,6 +14,7 @@
 // enforced server-side yet.
 const db = require('../db');
 const { rollupGroup, rollupDepartment } = require('./kpi-rollup-engine');
+const { DOMAIN_TOOLS } = require('./ai-tools-domain');
 
 function getLatestSnapshot() {
   const row = db.prepare('SELECT data FROM snapshots ORDER BY snapshot_date DESC LIMIT 1').get();
@@ -235,12 +236,25 @@ async function runTool(name, args, user) {
       ? `error: ${result.error}`
       : Array.isArray(result) ? `array(${result.length})` : `object(${Object.keys(result || {}).join(',')})`;
     logCall.run(user?.id || null, name, JSON.stringify(args || {}), summary, result?.error ? 0 : 1, result?.error || null);
-    return result;
+    return capResult(result);
   } catch (e) {
     console.error(`[ai-tools] ${name} failed:`, e.message);
     logCall.run(user?.id || null, name, JSON.stringify(args || {}), null, 0, e.message);
     return { error: 'Tool call failed — try a different question or be more specific.' };
   }
+}
+
+// Finance, HR, employee cost, procurement, aging, tax and collections lookups.
+TOOLS.push(...DOMAIN_TOOLS);
+
+// A tool result goes back to the model inside the next request, so an oversized one can
+// push that request past the provider's token limit (the "AI service returned an error"
+// failure). Results over this size are cut down, saying so, rather than sent whole.
+const MAX_RESULT_CHARS = 9000;
+function capResult(result) {
+  const json = JSON.stringify(result);
+  if (!json || json.length <= MAX_RESULT_CHARS) return result;
+  return { truncated: true, note: 'Result was too large and has been cut short — ask a narrower question (one month or topic) for the rest.', partial: json.slice(0, MAX_RESULT_CHARS) };
 }
 
 module.exports = { TOOLS, runTool };

@@ -3872,9 +3872,18 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
   }
 
   const disbursementsYTD = toM(Math.abs(A('disbursements')));
+  // Same accounts per calendar month (index 0 = Jan, same month bucketing as revM etc.
+  // above) so the Executive Overview's period filter can show disbursements for any
+  // selected months, not just the YTD total.
+  const disbM = Array(12).fill(0);
+  actuals.forEach(x => {
+    if (!inRange(String(x.accountNo), CONFIG.ranges.disbursements) || !x.postingDate) return;
+    disbM[new Date(x.postingDate).getUTCMonth()] += num(x.amount);
+  });
 
   const lending = {
     disbursementsYTD,
+    disbursementsMonthly: disbM.map(v => toM(Math.abs(v))),
   };
 
   // Superset charts — fetched daily alongside BC, stored in SQLite

@@ -18,6 +18,10 @@ const FEMALE_COLOR  = '#12707F'
 const AXIS_COLOR    = 'var(--chart-axis)'
 const GRID_COLOR    = 'var(--chart-grid)'
 const TOOLTIP_STYLE = { fontSize: 11, borderRadius: 8, border: '1px solid rgba(255,255,255,0.15)', background: '#0A3A46', color: '#fff' } // retheme-skip
+// Fixed light text in the dark tooltip — otherwise each row takes its bar's colour,
+// which is unreadable for grey/dark series.
+const TOOLTIP_LABEL = { color: '#FFFFFF', fontWeight: 700 }
+const TOOLTIP_ITEM  = { color: '#E6F0F3' }
 
 const fmtETBRaw = (n) => {
   if (n == null || isNaN(n)) return '—'
@@ -197,7 +201,7 @@ function BudgetForecastPanel() {
               <CartesianGrid strokeDasharray="3 3" stroke={GRID_COLOR} vertical={false} />
               <XAxis dataKey="label" tick={{ fontSize: 10, fill: AXIS_COLOR }} axisLine={false} tickLine={false} />
               <YAxis tickFormatter={fmtETBRaw} tick={{ fontSize: 10, fill: AXIS_COLOR }} axisLine={false} tickLine={false} />
-              <Tooltip formatter={(v) => fmtETBRaw(v)} contentStyle={TOOLTIP_STYLE} />
+              <Tooltip formatter={(v) => fmtETBRaw(v)} contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Bar dataKey="Current" name={`Current (${defaultName})`} fill="#0F5565" radius={[4, 4, 0, 0]} />
               {!altLooksIncomplete && (
@@ -610,7 +614,7 @@ export default function EmployeeCost({ data }) {
                 />
                 <Tooltip
                   formatter={(v, name) => [fmtETBRaw(v) + ' ETB', name]}
-                  contentStyle={TOOLTIP_STYLE}
+                  contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM}
                 />
                 <Legend wrapperStyle={{ fontSize: 11, paddingTop: 8 }} />
                 <Bar dataKey="kifiya" name="KIFIYA" fill={KIFIYA_COLOR} radius={[0, 3, 3, 0]} maxBarSize={14} />
@@ -663,7 +667,7 @@ export default function EmployeeCost({ data }) {
                 />
                 <Tooltip
                   formatter={(v) => [fmtETBRaw(v) + ' ETB', payrollType === 'All' ? 'Total Cost' : `${payrollType} Payroll`]}
-                  contentStyle={TOOLTIP_STYLE}
+                  contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM}
                 />
                 <Line
                   type="monotone"
@@ -1016,7 +1020,7 @@ export default function EmployeeCost({ data }) {
                   <YAxis tick={{ fontSize: 9, fill: AXIS_COLOR }} axisLine={false} tickLine={false} allowDecimals={false} />
                   <Tooltip
                     formatter={v => [v, 'Employees']}
-                    contentStyle={TOOLTIP_STYLE}
+                    contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM}
                   />
                   <Area type="monotone" dataKey="count" name="Headcount"
                     stroke="#0F5565" strokeWidth={2} fill="url(#hcGrad)" dot={{ r: 3, fill: '#0F5565' }} />
@@ -1038,7 +1042,7 @@ export default function EmployeeCost({ data }) {
                   <YAxis yAxisId="rate" orientation="right" tickFormatter={v => v + '%'}
                     tick={{ fontSize: 9, fill: '#EB7D23' }} axisLine={false} tickLine={false} />
                   <Tooltip
-                    contentStyle={TOOLTIP_STYLE}
+                    contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM}
                     formatter={(v, name) => name === 'Rate %' ? [v + '%', name] : [v, name]}
                   />
                   <Legend wrapperStyle={{ fontSize: 10, paddingTop: 6 }} />

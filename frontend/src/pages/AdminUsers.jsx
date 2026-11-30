@@ -432,7 +432,11 @@ function UserRow({ u, currentUserId, onChanged }) {
   )
 }
 
-const AI_PROVIDER_LABELS = { gemini: 'Gemini', openai: 'OpenAI', groq: 'Groq', claude: 'Claude' }
+const AI_PROVIDER_LABELS = { gemini: 'Gemini', openai: 'ChatGPT (OpenAI)', groq: 'Groq', claude: 'Claude' }
+// Shown in each provider's key/model inputs so an admin knows what to paste.
+const AI_PROVIDER_HINTS = {
+  openai: { key: 'OpenAI API key (starts with sk-)', model: 'gpt-4o-mini' },
+}
 
 // Lets an admin set the chatbot's provider + API key here instead of editing .env on the
 // server. GET /api/ai-settings only ever returns booleans/metadata, never the stored key —
@@ -543,14 +547,14 @@ function AiAssistantSettings() {
                   <input
                     value={draft.apiKey}
                     onChange={e => setDraft(p.id, { apiKey: e.target.value })}
-                    placeholder={p.configured ? 'Enter a new key to replace it' : 'API key'}
+                    placeholder={p.configured ? 'Enter a new key to replace it' : (AI_PROVIDER_HINTS[p.id]?.key || 'API key')}
                     type="password"
                     className="flex-1 min-w-[180px] text-xs border border-border rounded-xl px-3 py-2 text-ink outline-none focus:border-navy font-mono"
                   />
                   <input
                     value={draft.model}
                     onChange={e => setDraft(p.id, { model: e.target.value })}
-                    placeholder={p.model ? `Model (${p.model})` : 'Model override (optional)'}
+                    placeholder={p.model ? `Model (${p.model})` : AI_PROVIDER_HINTS[p.id]?.model ? `Model (optional, default ${AI_PROVIDER_HINTS[p.id].model})` : 'Model override (optional)'}
                     className="flex-1 min-w-[140px] text-xs border border-border rounded-xl px-3 py-2 text-ink outline-none focus:border-navy"
                   />
                   <button
