@@ -2,7 +2,6 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Cell
 } from 'recharts'
-import KpiCard from '../components/KpiCard.jsx'
 import PeriodFilterBar, { usePeriodSelection } from '../components/PeriodFilterBar.jsx'
 import { fmtETB, fmtPct, fmtNum } from '../lib/fmt.js'
 
@@ -14,6 +13,11 @@ const TOOLTIP_STYLE = { fontSize: 11, borderRadius: 8, border: '1px solid rgba(2
 // on the dark tooltip background — so title and rows get fixed light colours instead.
 const TOOLTIP_LABEL = { color: '#FFFFFF', fontWeight: 700 }
 const TOOLTIP_ITEM  = { color: '#E6F0F3' }
+// Collections and Disbursements tiles are hidden for now — the figures are still computed below, so turning
+// these back on is just flipping the flag.
+const SHOW_COLLECTIONS_DISBURSEMENTS = false
+// Partner-bank disbursement feed isn't connected yet — shows a "Coming soon" card instead.
+const SHOW_PARTNER_BANK_CHART = false
 const FULL_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 
 // P&L lines for any set of months — the exact same recomputation Financial Performance
@@ -28,8 +32,10 @@ function computeLines(dimActual, dimBudget, months) {
   const sal = sum(dimActual, 'sal'), salB = sum(dimBudget, 'sal')
   const opex = sum(dimActual, 'opex'), opexB = sum(dimBudget, 'opex')
   const fin = sum(dimActual, 'fin'), finB = sum(dimBudget, 'fin')
-  const gp = rev - cos, exp = sal + opex, eb = gp - exp
-  const gpB = revB - cosB, expB = salB + opexB, ebB = gpB - expB
+  const office = sum(dimActual, 'office'), officeB = sum(dimBudget, 'office')
+  const da = sum(dimActual, 'da'), daB = sum(dimBudget, 'da')
+  const gp = rev - cos, exp = sal + opex, eb = gp - exp - office, net = eb - da - fin
+  const gpB = revB - cosB, expB = salB + opexB, ebB = gpB - expB - officeB, netB = ebB - daB - finB
   const round1 = n => Math.round(n * 10) / 10
   return [
     { name: 'Revenue',         actual: rev, budget: revB, higherIsBetter: true  },
@@ -41,16 +47,71 @@ function computeLines(dimActual, dimBudget, months) {
     { name: 'Financial Costs', actual: fin, budget: finB, higherIsBetter: false },
     { name: 'EBITDA',          actual: eb,  budget: ebB,  higherIsBetter: true  },
     { name: 'EBITDA Margin %', actual: rev ? round1(eb / rev * 100) : 0, budget: revB ? round1(ebB / revB * 100) : 0, higherIsBetter: true, isPercent: true },
+    { name: 'Net Profit',      actual: net, budget: netB, higherIsBetter: true  },
   ]
 }
 
 const sumAt = (arr, months) => (arr ? months.reduce((s, i) => s + (Number(arr[i]) || 0), 0) : null)
-// "▲ 12.3% vs Oct" — change against the Compare To period, or null when there's none.
-function changeVs(cur, prior, label) {
-  if (cur == null || prior == null || !label || !prior) return null
-  const pct = ((cur - prior) / Math.abs(prior)) * 100
-  return `${pct >= 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(1)}% vs ${label}`
+
+// Small line icons for the KPI cards (inherit the card's accent colour).
+const ICONS = {
+  revenue: <path d="M3 17l6-6 4 4 8-8M15 7h6v6" />,
+  cost:    <path d="M4 3h16v18l-3-2-3 2-2-2-2 2-3-2-3 2V3zM8 8h8M8 12h8M8 16h5" />,
+  profit:  <path d="M12 2l9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5" />,
+  ebitda:  <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
+  people:  <path d="M17 21v-2a4 4 0 00-4-4H7a4 4 0 00-4 4v2M9 11a4 4 0 100-8 4 4 0 000 8zM23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" />,
 }
+const GOOD = '#2E7D32', BAD = '#D32F2F'
+
+// Executive Overview KPI card: accent stripe + icon, the headline value, and — when the
+// figure has a budget — a budget-attainment bar with "x% of budget" and the budget
+// amount spelled out, plus a "vs <compare period>" change chip when Compare To applies.
+// `lowerIsBetter` flips the colouring (Cost of Sales under budget is good).
+function OverviewKpi({ label, value, icon, accent, actual, budget, lowerIsBetter, change, footnote }) {
+  const pct = budget ? (actual / budget) * 100 : null
+  const good = pct == null ? null : lowerIsBetter ? pct <= 100 : pct >= 100
+  const tone = good == null ? 'var(--tbl-fg-muted)' : good ? GOOD : BAD
+  const changeGood = change == null ? null : lowerIsBetter ? change.pct <= 0 : change.pct >= 0
+  return (
+    <div className="relative bg-white rounded-2xl border border-border shadow-card p-5 overflow-hidden flex flex-col">
+      <div className="absolute inset-x-0 top-0 h-1" style={{ background: accent }} />
+      <div className="flex items-start justify-between gap-3">
+        <p className="text-[11px] font-bold uppercase tracking-wider text-muted leading-tight pt-1">{label}</p>
+        <span className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0" style={{ background: `${accent}1F`, color: accent }}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">{ICONS[icon]}</svg>
+        </span>
+      </div>
+      <p className="text-[26px] font-extrabold text-ink leading-tight tabular-nums mt-1">{value}</p>
+      {pct != null && (
+        <div className="mt-3">
+          <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--tbl-row-sub)' }}>
+            <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(Math.max(pct, 0), 100)}%`, background: tone }} />
+          </div>
+          <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px]">
+            <span className="font-bold" style={{ color: tone }}>{fmtPct(pct)} of budget</span>
+            <span className="text-muted font-medium truncate">Budget ETB {fmtETB(budget)}</span>
+          </div>
+        </div>
+      )}
+      {(change || footnote) && (
+        <div className="flex items-center gap-2 mt-auto pt-3 flex-wrap">
+          {change && (
+            <span
+              className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+              style={{ background: changeGood ? 'rgba(46,125,50,.12)' : 'rgba(211,47,47,.12)', color: changeGood ? GOOD : BAD }}
+            >
+              {change.pct >= 0 ? '▲' : '▼'} {Math.abs(change.pct).toFixed(1)}% vs {change.label}
+            </span>
+          )}
+          {footnote && <span className="text-[11px] text-muted font-medium">{footnote}</span>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// Change vs the Compare To period as { pct, label }, or null when there's none.
+const delta = (cur, prior, label) => (cur == null || prior == null || !prior || !label ? null : { pct: ((cur - prior) / Math.abs(prior)) * 100, label })
 
 export default function Overview({ data }) {
   const monthly     = data.budgetOverview?.monthly
@@ -83,7 +144,6 @@ export default function Overview({ data }) {
   const cos = line(lines, 'Cost of Sales')
   const gp = line(lines, 'Gross Profit')
   const ebitda = line(lines, 'EBITDA')
-  const revPct = rev?.budget ? (rev.actual / rev.budget) * 100 : null
 
   // Collections = money received into the bank accounts (bank ledger inflows), month by
   // month — summed over whichever months are selected (all of them for YTD), so the YTD
@@ -106,13 +166,6 @@ export default function Overview({ data }) {
   const lp = data.lending?.loanPortfolio
 
   const pLabel = filtered ? periodLabel : 'YTD'
-  const budgetSub = (l, cur) => {
-    const parts = []
-    if (l?.budget) parts.push(`${fmtPct((l.actual / l.budget) * 100)} of budget`)
-    const ch = changeVs(cur, line(priorLines, l?.name)?.actual, priorLabel)
-    if (ch) parts.push(ch)
-    return parts.join(' · ') || null
-  }
 
   const disbByBank = data.loanOps?.disbByBank || []
   const toggleMonth = i => sel.setSelMonths(cur => (cur.includes(i) ? cur.filter(x => x !== i) : [...cur, i]))
@@ -121,12 +174,17 @@ export default function Overview({ data }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-lg font-extrabold text-ink mb-0.5">Executive Overview</h2>
-          <p className="text-xs text-muted font-medium">
-            {filtered
-              ? `Viewing ${periodLabel} — all business units · uncheck it (or use Clear filters) to return to YTD`
-              : `Year-to-date performance — all business units${data.asOf ? ` · through ${data.asOf}` : ''}`}
-          </p>
+          <h2 className="text-lg font-extrabold text-ink mb-1">Executive Overview</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className="text-[11px] font-bold px-2.5 py-1 rounded-full"
+              style={{ background: 'rgba(235,125,35,.14)', color: '#EB7D23' }}
+            >
+              {filtered ? `${periodLabel} ${year}` : `Year to date${data.asOf ? ` · through ${data.asOf}` : ''}`}
+            </span>
+            <span className="text-xs text-muted font-medium">All business units</span>
+            {priorLabel && <span className="text-xs text-muted font-medium">· compared with {priorLabel}</span>}
+          </div>
         </div>
         <div className="flex flex-wrap items-end gap-2.5 ml-auto">
           <PeriodFilterBar sel={sel} mData={mData} />
@@ -142,51 +200,46 @@ export default function Overview({ data }) {
       </div>
 
       {/* KPIs */}
-      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-4 gap-4">
-        <KpiCard
-          label={`Revenue ${pLabel}`}
-          value={`ETB ${fmtETB(rev?.actual)}`}
-          sub={budgetSub(rev, rev?.actual)}
-          trend={revPct != null ? (revPct >= 100 ? 'up' : 'down') : null}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+        <OverviewKpi
+          label="Revenue" icon="revenue" accent="#EB7D23"
+          value={`ETB ${fmtETB(rev?.actual)}`} actual={rev?.actual} budget={rev?.budget}
+          change={delta(rev?.actual, line(priorLines, 'Revenue')?.actual, priorLabel)}
         />
-        <KpiCard
-          label={`Cost of Sales ${pLabel}`}
-          value={`ETB ${fmtETB(cos?.actual)}`}
-          sub={budgetSub(cos, cos?.actual)}
-          trend={cos?.actual != null ? (cos.actual <= cos?.budget ? 'up' : 'down') : null}
-          accent={cos?.actual != null && cos.actual > cos?.budget ? '#D32F2F' : undefined}
+        <OverviewKpi
+          label="Cost of Sales" icon="cost" accent="#12707F" lowerIsBetter
+          value={`ETB ${fmtETB(cos?.actual)}`} actual={cos?.actual} budget={cos?.budget}
+          change={delta(cos?.actual, line(priorLines, 'Cost of Sales')?.actual, priorLabel)}
         />
-        <KpiCard
-          label={`Gross Profit ${pLabel}`}
-          value={`ETB ${fmtETB(gp?.actual)}`}
-          sub={budgetSub(gp, gp?.actual)}
-          trend={gp?.actual >= gp?.budget ? 'up' : 'down'}
+        <OverviewKpi
+          label="Gross Profit" icon="profit" accent="#2E7D32"
+          value={`ETB ${fmtETB(gp?.actual)}`} actual={gp?.actual} budget={gp?.budget}
+          change={delta(gp?.actual, line(priorLines, 'Gross Profit')?.actual, priorLabel)}
         />
-        <KpiCard
-          label={`EBITDA ${pLabel}`}
-          value={`ETB ${fmtETB(ebitda?.actual)}`}
-          sub={[`Budget ETB ${fmtETB(ebitda?.budget)}`, changeVs(ebitda?.actual, line(priorLines, 'EBITDA')?.actual, priorLabel)].filter(Boolean).join(' · ')}
-          trend={ebitda?.actual > 0 ? 'up' : 'down'}
+        <OverviewKpi
+          label="EBITDA" icon="ebitda" accent="#3FA7E1"
+          value={`ETB ${fmtETB(ebitda?.actual)}`} actual={ebitda?.actual} budget={ebitda?.budget}
+          change={delta(ebitda?.actual, line(priorLines, 'EBITDA')?.actual, priorLabel)}
         />
-        <KpiCard
-          label={`Collections ${pLabel}`}
-          value={`ETB ${fmtETB(collections)}`}
-          sub={changeVs(collections, collPrior, priorLabel) || 'Cash received into bank accounts'}
-          trend="up"
-        />
-        <KpiCard
-          label={`Disbursements ${pLabel}`}
-          value={`ETB ${fmtETB(disbursements)}`}
-          sub={filtered && !disbMonthly
-            ? 'Monthly split arrives with the next sync'
-            : changeVs(disbursements, disbPrior, priorLabel) || 'Loans issued'}
-          trend="up"
-        />
-        <KpiCard
-          label={filtered ? `Headcount end of ${FULL_MONTHS[months[months.length - 1]] || ''}` : 'Headcount'}
+        {SHOW_COLLECTIONS_DISBURSEMENTS && <>
+          <OverviewKpi
+            label="Collections" icon="revenue" accent="#90D4CE"
+            value={`ETB ${fmtETB(collections)}`}
+            change={delta(collections, collPrior, priorLabel)} footnote="Cash received into bank accounts"
+          />
+          <OverviewKpi
+            label="Disbursements" icon="revenue" accent="#F39A4D"
+            value={`ETB ${fmtETB(disbursements)}`}
+            change={delta(disbursements, disbPrior, priorLabel)}
+            footnote={filtered && !disbMonthly ? 'Monthly split arrives with the next sync' : 'Loans issued'}
+          />
+        </>}
+        <OverviewKpi
+          label={filtered ? `Headcount · end of ${FULL_MONTHS[months[months.length - 1]] || ''}` : 'Headcount'}
+          icon="people" accent="#7A2E8A"
           value={fmtNum(headcount)}
-          sub={changeVs(headcount, headPrior, priorLabel) || (lp ? `PAR: ${fmtPct(lp.parPct)}` : 'Active staff')}
-          trend={lp ? (lp.parPct > 5 ? 'down' : 'up') : null}
+          change={delta(headcount, headPrior, priorLabel)}
+          footnote={lp ? `PAR: ${fmtPct(lp.parPct)}` : 'Active staff'}
         />
       </div>
 
@@ -213,7 +266,14 @@ export default function Overview({ data }) {
 
         <div className="bg-white rounded-2xl border border-border p-5 shadow-card">
           <h3 className="text-sm font-bold text-ink mb-4">Disbursements by Partner Bank — YTD (ETB)</h3>
-          {disbByBank.length > 0 ? (
+          {!SHOW_PARTNER_BANK_CHART ? (
+            <div className="h-[220px] flex flex-col items-center justify-center gap-2 text-center">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full" style={{ background: 'rgba(235,125,35,.15)', color: '#EB7D23' }}>
+                Coming soon
+              </span>
+              <p className="text-xs text-muted max-w-[260px]">Disbursements by partner bank will appear here once its data feed is connected.</p>
+            </div>
+          ) : disbByBank.length > 0 ? (
             <ResponsiveContainer width="100%" height={220}>
               <BarChart data={disbByBank} layout="vertical" margin={{ top: 0, right: 10, left: 0, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke={GRID_COLOR} horizontal={false} />
