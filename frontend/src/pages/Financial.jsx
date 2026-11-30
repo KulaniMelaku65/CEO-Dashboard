@@ -248,6 +248,7 @@ const LINE_COLORS = {
   'Financial Costs':'#C9556B',
   EBITDA:           '#2E7D32',
   'EBITDA Margin %':'#2E7D32',
+  'Net Profit':     '#0F5565',
 }
 
 // Hidden for now — not currently wanted on this page. Underlying data/logic is left
@@ -521,8 +522,12 @@ export default function Financial({ data }) {
     const sal = sumDim(dimActual, months, vcs, bus, 'sal'), salB  = sumDim(dimBudget, months, vcs, bus, 'sal')
     const opex = sumDim(dimActual, months, vcs, bus, 'opex'), opexB = sumDim(dimBudget, months, vcs, bus, 'opex')
     const fin = sumDim(dimActual, months, vcs, bus, 'fin'), finB = sumDim(dimBudget, months, vcs, bus, 'fin')
-    const gp = rev - cos, exp = sal + opex, eb = gp - exp
-    const gpB = revB - cosB, expB = salB + opexB, ebB = gpB - expB
+    // Office Shared Services Fees (8341) sits outside Total OPEX but BC's EBITDA still
+    // subtracts it; Net Profit = EBITDA − Depreciation − Financial Costs (M-MGT-RPT 50000).
+    const office = sumDim(dimActual, months, vcs, bus, 'office'), officeB = sumDim(dimBudget, months, vcs, bus, 'office')
+    const da = sumDim(dimActual, months, vcs, bus, 'da'), daB = sumDim(dimBudget, months, vcs, bus, 'da')
+    const gp = rev - cos, exp = sal + opex, eb = gp - exp - office, net = eb - da - fin
+    const gpB = revB - cosB, expB = salB + opexB, ebB = gpB - expB - officeB, netB = ebB - daB - finB
     const round1 = n => Math.round(n * 10) / 10
     return [
       { name: 'Revenue',         actual: rev, budget: revB, higherIsBetter: true  },
@@ -534,6 +539,7 @@ export default function Financial({ data }) {
       { name: 'Financial Costs', actual: fin, budget: finB, higherIsBetter: false },
       { name: 'EBITDA',          actual: eb,  budget: ebB,  higherIsBetter: true  },
       { name: 'EBITDA Margin %', actual: rev ? round1(eb / rev * 100) : 0, budget: revB ? round1(ebB / revB * 100) : 0, higherIsBetter: true, isPercent: true },
+      { name: 'Net Profit',      actual: net, budget: netB, higherIsBetter: true  },
     ]
   }
 
@@ -1077,7 +1083,7 @@ export default function Financial({ data }) {
                 const pct      = line.budget ? (line.actual / line.budget) * 100 : 0
                 const good     = line.higherIsBetter ? variance >= 0 : variance <= 0
                 const color    = good ? '#2E7D32' : '#D32F2F'
-                const isSubtot = line.name === 'Gross Profit' || line.name === 'EBITDA'
+                const isSubtot = line.name === 'Gross Profit' || line.name === 'EBITDA' || line.name === 'Net Profit'
                 return (
                   <tr
                     key={line.name}

@@ -132,9 +132,10 @@ const getEmployeeCost = {
 function plForMonths(snap, months) {
   const A = snap.budgetActual?.dimActual || [], B = snap.budgetActual?.dimBudget || [];
   const sum = (rows, metric) => rows.filter(r => months.includes(r.mi) && r.metric === metric).reduce((s, r) => s + r.amount, 0);
-  const rev = sum(A, 'rev'), cos = sum(A, 'cos'), sal = sum(A, 'sal'), opex = sum(A, 'opex'), fin = sum(A, 'fin');
-  const revB = sum(B, 'rev'), cosB = sum(B, 'cos'), salB = sum(B, 'sal'), opexB = sum(B, 'opex'), finB = sum(B, 'fin');
-  const gp = rev - cos, gpB = revB - cosB, eb = gp - sal - opex, ebB = gpB - salB - opexB;
+  const rev = sum(A, 'rev'), cos = sum(A, 'cos'), sal = sum(A, 'sal'), opex = sum(A, 'opex'), fin = sum(A, 'fin'), office = sum(A, 'office'), da = sum(A, 'da');
+  const revB = sum(B, 'rev'), cosB = sum(B, 'cos'), salB = sum(B, 'sal'), opexB = sum(B, 'opex'), finB = sum(B, 'fin'), officeB = sum(B, 'office'), daB = sum(B, 'da');
+  // BC's formulas: EBITDA also subtracts account 8341; Net Profit = EBITDA − Depreciation − Financial Costs.
+  const gp = rev - cos, gpB = revB - cosB, eb = gp - sal - opex - office, ebB = gpB - salB - opexB - officeB;
   const line = (name, a, b) => ({ line: name, actual: r1(a), budget: r1(b), pctOfBudget: b ? r1((a / b) * 100) : null });
   return [
     line('Revenue', rev, revB), line('Cost of Sales', cos, cosB), line('Gross Profit', gp, gpB),
@@ -142,12 +143,13 @@ function plForMonths(snap, months) {
     line('Salaries (OPEX)', sal, salB), line('Other operating expenses', opex, opexB), line('Expenses (total)', sal + opex, salB + opexB),
     line('Financial Costs', fin, finB), line('EBITDA', eb, ebB),
     { line: 'EBITDA Margin %', actual: rev ? r1((eb / rev) * 100) : null, budget: revB ? r1((ebB / revB) * 100) : null },
+    line('Net Profit', eb - da - fin, ebB - daB - finB),
   ];
 }
 
 const getFinancialPerformance = {
   name: 'get_financial_performance',
-  description: 'Company P&L (Financial Performance): revenue, cost of sales, gross profit and margin, salaries, operating expenses, financial costs, EBITDA and margin — actual vs budget — year to date or for one month, plus the monthly revenue budget-vs-actual series and the headline financial ratios (margins, current ratio, debt/equity…). Use for revenue, profit, EBITDA, expense or budget-attainment questions.',
+  description: 'Company P&L (Financial Performance): revenue, cost of sales, gross profit and margin, salaries, operating expenses, financial costs, EBITDA and margin, net profit — actual vs budget — year to date or for one month, plus the monthly revenue budget-vs-actual series and the headline financial ratios (margins, current ratio, debt/equity…). Use for revenue, profit, EBITDA, expense or budget-attainment questions.',
   parameters: {
     type: 'object',
     properties: {
