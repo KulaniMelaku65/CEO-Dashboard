@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
+import { BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LabelList } from 'recharts'
 import {
   NAVY, TEAL, ORANGE, DTEAL, BLUE, AXIS_TICK, GRID_STROKE, TOOLTIP_STYLE,
   fmtMoney, fmtInt, fmtDay, fmtMonth, monthAxis, truncateLabel, sumBy, groupBy,
@@ -7,6 +7,10 @@ import {
 } from './shared.jsx'
 
 const STATUS_COLORS = { Released: TEAL, Open: BLUE, 'Pending Approval': ORANGE }
+// Same header order as the Requisition Summary page.
+const STATUSES = [['Open', BLUE], ['Pending Approval', ORANGE], ['Released', TEAL]]
+const REJECTED = 'Rejected'
+const PURPLE = '#7A2E8A'
 
 function Body({ proc, data }) {
   const [status, setStatus] = useState(null)
@@ -15,13 +19,19 @@ function Body({ proc, data }) {
   const buName = c => (c ? dimNames[c] || c : '(none)')
 
   const all = proc.po.rows
+  const approvalsLoaded = proc.po.approvalsLoaded !== false
+  // "Rejected" isn't a Business Central status (a rejected PO drops back to Open), so it's a
+  // pseudo-status: any PO whose own approval was rejected at least once.
+  const matches = (r, st) => (st === REJECTED ? r.rej > 0 : r.st === st)
   const etbAll = useMemo(() => all.filter(r => r.cur === 'ETB'), [all])
-  const etb = useMemo(() => (status ? etbAll.filter(r => r.st === status) : etbAll), [etbAll, status])
+  const etb = useMemo(() => (status ? etbAll.filter(r => matches(r, status)) : etbAll), [etbAll, status])
 
   const total = sumBy(etb, r => r.amt)
   const totalVat = sumBy(etb, r => r.vat)
   const vendors = new Set(etb.map(r => r.vn)).size
-  const pending = etbAll.filter(r => r.st === 'Pending Approval')
+  const ofStatus = st => etbAll.filter(r => matches(r, st))
+  const rejected = ofStatus(REJECTED)
+  const toggle = st => setStatus(cur => (cur === st ? null : st))
 
   const byStatus = groupBy(etbAll, r => r.st, r => r.amt).sort((a, b) => b.total - a.total)
   const byMonth = groupBy(etb.filter(r => r.od), r => r.od.slice(0, 7), r => r.amt).sort((a, b) => a.key.localeCompare(b.key))
@@ -38,32 +48,52 @@ function Body({ proc, data }) {
     <div className="space-y-4">
       <ForeignNote rows={all} />
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <Kpi label="Purchase orders" value={fmtInt(etb.length)} sub={status ? `${status} only` : 'ETB orders'} accent={NAVY} />
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <Kpi label="Purchase orders" value={fmtInt(etb.length)} sub={status ? `${status} only` : fmtMoney(sumBy(etbAll, r => r.amt))} accent={NAVY} />
+        {STATUSES.map(([s, c]) => {
+          const rows = ofStatus(s)
+          return (
+            <Kpi
+              key={s}
+              label={s}
+              value={fmtInt(rows.length)}
+              sub={fmtMoney(sumBy(rows, r => r.amt))}
+              accent={c === TEAL ? DTEAL : c}
+              onClick={() => toggle(s)}
+              selected={status === s}
+            />
+          )
+        })}
+        <Kpi
+          label="Rejected"
+          value={approvalsLoaded ? fmtInt(rejected.length) : '—'}
+          sub={approvalsLoaded
+            ? `${fmtMoney(sumBy(rejected, r => r.amt))} · ${fmtInt(rejected.filter(r => r.st === 'Released').length)} later released`
+            : 'Approval entries unavailable'}
+          accent={PURPLE}
+          onClick={approvalsLoaded ? () => toggle(REJECTED) : undefined}
+          selected={status === REJECTED}
+        />
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <Kpi label="Order value (ex-VAT)" value={fmtMoney(total)} accent={DTEAL} />
         <Kpi label="Order value (incl. VAT)" value={fmtMoney(totalVat)} sub={`VAT ${fmtMoney(totalVat - total)}`} accent={NAVY} />
         <Kpi label="Average PO" value={fmtMoney(etb.length ? total / etb.length : 0)} accent={BLUE} />
         <Kpi label="Vendors" value={fmtInt(vendors)} accent={NAVY} />
-        <Kpi
-          label="Pending approval"
-          value={fmtInt(pending.length)}
-          sub={fmtMoney(sumBy(pending, r => r.amt))}
-          accent={ORANGE}
-          onClick={() => setStatus(s => (s === 'Pending Approval' ? null : 'Pending Approval'))}
-          selected={status === 'Pending Approval'}
-        />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <Panel title="Order value by status" subtitle="Click a bar to filter the whole page to that status">
           <ResponsiveContainer width="100%" height={230}>
-            <BarChart data={byStatus} margin={{ top: 18, right: 8, left: 0, bottom: 0 }}>
+            <BarChart data={byStatus} margin={{ top: 24, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid stroke={GRID_STROKE} vertical={false} />
               <XAxis dataKey="key" tick={AXIS_TICK} axisLine={false} tickLine={false} />
               <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={52} tickFormatter={v => fmtMoney(v, '').trim()} />
               <Tooltip {...TOOLTIP_STYLE} formatter={(v, _n, p) => [`${fmtMoney(v)} · ${p.payload.n} POs`, 'Value']} />
-              <Bar dataKey="total" radius={[4, 4, 0, 0]} onClick={d => setStatus(s => (s === d.key ? null : d.key))} style={{ cursor: 'pointer' }}>
-                {byStatus.map(s => <Cell key={s.key} fill={STATUS_COLORS[s.key] || ORANGE} fillOpacity={!status || status === s.key ? 1 : 0.3} />)}
+              <Bar dataKey="total" radius={[4, 4, 0, 0]} onClick={d => toggle(d.key)} style={{ cursor: 'pointer' }}>
+                {byStatus.map(s => <Cell key={s.key} fill={STATUS_COLORS[s.key] || ORANGE} fillOpacity={!status || status === REJECTED || status === s.key ? 1 : 0.3} />)}
+                <LabelList dataKey="total" position="top" formatter={v => fmtMoney(v)} style={{ fill: 'var(--tbl-fg)', fontSize: 11, fontWeight: 700 }} />
               </Bar>
             </BarChart>
           </ResponsiveContainer>
