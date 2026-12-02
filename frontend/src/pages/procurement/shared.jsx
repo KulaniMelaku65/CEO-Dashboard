@@ -174,7 +174,7 @@ function applyPeriod(proc, year, monthSet) {
   const vdRows = filterRows(proc.vendorDelivery?.rows || [], 'pd', year, monthSet)
   return {
     ...proc,
-    po: { rows: poRows },
+    po: { ...proc.po, rows: poRows },
     spend: { ...proc.spend, rows: spendRows },
     requisitions: { ...proc.requisitions, rows: reqRows, count: reqRows.length },
     pendingPr: { ...proc.pendingPr, rows: pendRows, count: pendRows.length },

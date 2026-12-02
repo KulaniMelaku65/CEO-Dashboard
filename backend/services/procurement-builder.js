@@ -447,7 +447,13 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     procYear,
     endpoints,
     vendorDelivery,
-    po: { rows: pos },
+    // `rej` = the PO's own approval rounds that ended in a rejection (rounds copied over from
+    // the requisition it was made from are excluded — see poTiming). Like requisitions,
+    // "Rejected" isn't a BC status: a rejected PO drops back to Open.
+    po: {
+      rows: pos.map(r => ({ ...r, rej: poTiming(r.no, !!prOfPo.get(r.no)).po.rej })),
+      approvalsLoaded: fetched.approvals.length > 0,
+    },
     variance,
     commitments,
     spend: { rows: spendRows, currencyLoaded: fetched.invoiceCurrency.length > 0 },
