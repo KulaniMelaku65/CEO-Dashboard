@@ -19,6 +19,13 @@ function Body({ proc }) {
   const openPrs = prs.filter(r => r.st === 'Open' && r.d)
   const openPrAge = openPrs.length ? sumBy(openPrs, r => daysBetween(r.d, asOf)) / openPrs.length : 0
   const oc = proc.offContract
+  // PR → PO conversion: of the requisitions released in the period, how many became a PO.
+  // A requisition made into a PO is archived in BC (requisitions.archived, with `pos`).
+  const archiveLoaded = !!proc.requisitions.archiveLoaded
+  const relArch = (proc.requisitions.archived || []).filter(r => r.st === 'Released')
+  const relLive = prs.filter(r => r.st === 'Released')
+  const converted = relArch.filter(r => r.pos?.length)
+  const relTotal = relArch.length + relLive.length
   // DOA: approval exceptions from the approval entries (see poApprovalCheck in shared.jsx).
   const hasSteps = etb.some(r => Array.isArray(r.steps))
   const approvalExceptions = etb.filter(r => APPROVAL_CHECKS[poApprovalCheck(r)].exception)
@@ -49,7 +56,13 @@ function Body({ proc }) {
           sub={!hasSteps ? 'Added on the next sync' : approvalExceptions.length ? fmtMoney(sumBy(approvalExceptions, r => r.amt)) : 'Every released PO fully approved'}
           accent={!hasSteps ? NAVY : approvalExceptions.length ? RED : DTEAL}
         />
-        <Kpi label="Purchase requisitions" value={fmtInt(prs.length)} sub={`${fmtMoney(sumBy(prs.filter(r => r.cur === 'ETB'), r => r.amt))}`} accent={NAVY} />
+        <Kpi
+          label="PR → PO conversion"
+          value={archiveLoaded && relTotal ? `${Math.round((converted.length / relTotal) * 100)}%` : '—'}
+          sub={archiveLoaded ? `${fmtInt(converted.length)} of ${fmtInt(relTotal)} released requisitions became POs` : 'Needs the requisition archive feed'}
+          accent={TEAL}
+        />
+        <Kpi label="Purchase requisitions (live)" value={fmtInt(prs.length)} sub={`${fmtMoney(sumBy(prs.filter(r => r.cur === 'ETB'), r => r.amt))}`} accent={NAVY} />
         <Kpi label="Pending PR approvals" value={fmtInt(proc.pendingPr.count)} sub={`${fmtMoney(sumBy(proc.pendingPr.rows.filter(r => r.cur === 'ETB'), r => r.amt))}`} accent={ORANGE} />
         <Kpi label="Open PRs — average age" value={`${Math.round(openPrAge)} days`} sub={`${fmtInt(openPrs.length)} open`} accent={BLUE} />
         <Kpi
@@ -60,7 +73,8 @@ function Body({ proc }) {
         />
       </div>
 
-      <Notice tone="info" title="PO cycle time and PR-to-PO conversion can't be calculated yet">
+      {(proc.variance.totals.linesWithReceipt === 0 || (proc.endpoints.cycleTime && (!proc.endpoints.cycleTime.ok || proc.endpoints.cycleTime.rows === 0)) || !archiveLoaded) && (
+      <Notice tone="info" title="Not yet measurable">
         <ul className="list-disc pl-4 space-y-0.5">
           {proc.endpoints.cycleTime?.ok && proc.endpoints.cycleTime.rows === 0 && (
             <li>The cycle-time feed (<strong>{proc.endpoints.cycleTime.name}</strong>) is connected but returns 0 rows.</li>
@@ -68,13 +82,13 @@ function Body({ proc }) {
           {proc.endpoints.cycleTime && !proc.endpoints.cycleTime.ok && (
             <li>The cycle-time feed (<strong>{proc.endpoints.cycleTime.name}</strong>) could not be read: {proc.endpoints.cycleTime.error}</li>
           )}
-          <li>
-            None of the PO feeds carries a requisition reference, so a requisition can't be matched to the purchase order it became
-            ({fmtInt(proc.requisitions.count)} requisitions and {fmtInt(proc.po.rows.length)} POs exist, but nothing joins them).
-          </li>
-          {proc.variance.totals.linesWithReceipt === 0 && <li>No receipts are posted against any PO, so there's no receipt date to measure the end of the cycle.</li>}
+          {!archiveLoaded && (
+            <li>The requisition archive (<strong>KFT_Purchase_Requisitions_Archive</strong>) couldn't be read, so requisitions already made into POs — and the PR → PO conversion rate — aren't available in this sync.</li>
+          )}
+          {proc.variance.totals.linesWithReceipt === 0 && <li>No receipts are posted against any PO, so there's no receipt date to measure the PO → receipt part of the cycle. PR and PO approval times are on the Procurement Cycle Time page.</li>}
         </ul>
       </Notice>
+      )}
 
       <Panel title="Data connections" subtitle="Live status of every Procurement report's Business Central feed">
         <DrillTable

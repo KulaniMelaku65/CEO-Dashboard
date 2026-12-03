@@ -181,7 +181,7 @@ function applyPeriod(proc, year, monthSet) {
     ...proc,
     po: { ...proc.po, rows: poRows },
     spend: { ...proc.spend, rows: spendRows },
-    requisitions: { ...proc.requisitions, rows: reqRows, count: reqRows.length },
+    requisitions: { ...proc.requisitions, rows: reqRows, count: reqRows.length, archived: filterRows(proc.requisitions?.archived || [], 'd', year, monthSet) },
     pendingPr: { ...proc.pendingPr, rows: pendRows, count: pendRows.length },
     vendorDelivery: { ...proc.vendorDelivery, rows: vdRows, count: vdRows.length },
     // Cycle-time documents scoped by the date each was raised. `cycleAll` keeps the
@@ -194,6 +194,9 @@ function applyPeriod(proc, year, monthSet) {
       pv: filterRows(proc.cycle.pv || [], 'raised', year, monthSet),
     },
     cycleAll: proc.cycle,
+    // Every archived requisition regardless of period, so a PO in the period can be matched
+    // to a requisition raised before it.
+    archivedReqAll: proc.requisitions?.archived || [],
     commitments: rebuildCommitments(filterRows(proc.commitments?.rows || [], 'date', year, monthSet)),
     variance: rebuildVariance(filterRows(proc.variance?.rows || [], 'date', year, monthSet), proc.variance?.foreign),
     offContract: rebuildOffContract(filterRows(proc.offContract?.rows || [], 'date', year, monthSet), proc.offContract?.foreign),

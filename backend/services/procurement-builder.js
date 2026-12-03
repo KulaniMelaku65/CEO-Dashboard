@@ -33,6 +33,10 @@ const SUPPORT_FEEDS = {
   ppvApprovals:    ['essApprovalEntries', "?$filter=startswith(documentNo,'PPV')&$select=entryNo,documentNo,sequenceNo,status,approverId,senderId,dateTimeSentForApproval,lastDateTimeModified"],
   orderLinks:      ['purchaseDocuments', "?$filter=documentType eq 'Order'&$select=number,quoteNumber"],
   ppv:             ['KFT_Direct_Pay_Vouchers', "?$filter=startswith(voucherNo,'PPV')"],
+  // Archived requisitions: BC archives a requisition (purchase quote) to Purchase Header
+  // Archive when it's made into a PO, so it leaves KFT_Purchase_Requisitions. Needed for
+  // released-REQ totals and PO-vs-requisition variance. Best-effort: absent = live-only view.
+  reqArchive:      ['KFT_Purchase_Requisitions_Archive', ''],
   invoiceCurrency: ['VendorLedgerEntries', "?$filter=Document_Type eq 'Invoice'&$select=Document_No,Currency_Code,Amount,Amount_LCY"],
 };
 
@@ -370,6 +374,24 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     ...approvalInfo(r.prNo, r.status),
   }));
   const prCurrency = new Map(prRows.map(r => [r.no, r.cur]));
+  // Archived requisitions (made into POs), latest archived version of each. Same compact
+  // shape as prRows plus `pos` = the PO(s) made from it. Their approval history moved onto
+  // the PO, so `rel` (released) comes from the PR part of that PO's approval rounds.
+  const posOfPr = new Map();
+  fetched.orderLinks.filter(o => o.quoteNumber).forEach(o => { if (!posOfPr.has(o.quoteNumber)) posOfPr.set(o.quoteNumber, []); posOfPr.get(o.quoteNumber).push(o.number); });
+  const latestArchive = new Map();
+  fetched.reqArchive.forEach(r => { const cur = latestArchive.get(r.prNo); if (!cur || (r.versionNo || 0) > (cur.versionNo || 0)) latestArchive.set(r.prNo, r); });
+  const liveNos = new Set(prRows.map(r => r.no));
+  const archivedPrRows = [...latestArchive.values()].filter(r => !liveNos.has(r.prNo)).map(r => {
+    const pos = posOfPr.get(r.prNo) || [];
+    const prAppr = pos.length ? poTiming(pos[0], true).pr?.appr : null;
+    return {
+      no: r.prNo, d: cleanDate(r.documentDate), od: cleanDate(r.orderDate), arch: cleanDate(r.dateArchived), st: r.status,
+      u: r.assignedUserId || '', v: trim(r.payToName), bu: r.globalDim2 || '', dim1: r.globalDim1 || '',
+      cur: normCur(r.currencyCode), amt: round2(r.amount), desc: trim(r.postingDescription),
+      pos, rel: r.status === 'Released' ? day(prAppr) : null,
+    };
+  });
   const pendingRows = fetched.pendingPr.map(r => ({
     no: r.prNo, d: cleanDate(r.documentDate), u: r.assignedUserId || '', v: trim(r.payToName),
     bu: r.globalDim2 || '', dim1: r.globalDim1 || '', cur: prCurrency.get(r.prNo) || 'ETB',
@@ -488,7 +510,7 @@ async function buildProcurement(asOfDate, bypassCache = true) {
       rows: pos.map(r => {
         const t = poTiming(r.no, !!prOfPo.get(r.no)).po;
         return {
-          ...r, rej: t.rej, apr: t.apr, fa: t.fa, pw: t.pw, rb: t.rb, snd: t.snd, steps: t.steps, rounds: t.rounds,
+          ...r, pr: prOfPo.get(r.no) || '', rej: t.rej, apr: t.apr, fa: t.fa, pw: t.pw, rb: t.rb, snd: t.snd, steps: t.steps, rounds: t.rounds,
           sent: t.sent ? t.sent.slice(0, 10) : null, appr: t.appr ? t.appr.slice(0, 10) : null,
         };
       }),
@@ -498,7 +520,12 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     commitments,
     spend: { rows: spendRows, currencyLoaded: fetched.invoiceCurrency.length > 0 },
     budget: { budgets },
-    requisitions: { count: prRows.length, rows: prRows, approvalsLoaded: fetched.approvals.length > 0 },
+    requisitions: {
+      count: prRows.length, rows: prRows, approvalsLoaded: fetched.approvals.length > 0,
+      // Requisitions already made into POs (see archivedPrRows). archiveLoaded=false when the
+      // archive feed isn't published/readable — pages then fall back to live-only figures.
+      archived: archivedPrRows, archiveLoaded: fetched.reqArchive.length > 0,
+    },
     cycle,
     pendingPr: { count: pendingRows.length, rows: pendingRows },
     offContract,
