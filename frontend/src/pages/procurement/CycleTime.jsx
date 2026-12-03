@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
-import { BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, LabelList } from 'recharts'
+import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, LabelList } from 'recharts'
 import {
   NAVY, TEAL, ORANGE, RED, DTEAL, BLUE, AXIS_TICK, GRID_STROKE, TOOLTIP_STYLE,
-  fmtInt, fmtDay, truncateLabel, sumBy, legendFormatter,
+  fmtInt, fmtDay, fmtDayShort, fmtMonth, monthAxis, truncateLabel, sumBy, legendFormatter,
   Kpi, Panel, Notice, PageHeader, DrillTable, ProcData,
 } from './shared.jsx'
 
@@ -93,6 +93,26 @@ function Body({ proc }) {
   }
   const segTotal = (seg.prAppr || 0) + (seg.toPo || 0) + (seg.poAppr || 0)
 
+  // Average approval time per month (month first sent for approval), one line per stage.
+  const trend = useMemo(() => {
+    const months = new Map()
+    STAGES.forEach(s => stats[s.key].approved.forEach(r => {
+      const m = dayOf(r.sent).slice(0, 7)
+      const row = months.get(m) || { m }
+      ;(row[`_${s.key}`] = row[`_${s.key}`] || []).push(r.days)
+      months.set(m, row)
+    }))
+    return [...months.values()].sort((a, b) => a.m.localeCompare(b.m)).map(row => {
+      const out = { m: row.m }
+      STAGES.forEach(s => {
+        const xs = row[`_${s.key}`] || []
+        out[s.key] = xs.length ? Math.round(avg(xs) * 10) / 10 : null
+        out[`${s.key}N`] = xs.length
+      })
+      return out
+    })
+  }, [stats])
+
   const pendingAll = STAGES.flatMap(s => stats[s.key].pending.map(p => ({ ...p, stage: s.short }))).sort((a, b) => b.wait - a.wait)
   const stageChart = STAGES.map(s => ({ stage: s.short, avg: stats[s.key].avg || 0, median: stats[s.key].median || 0, color: s.color }))
   const slow = [...stats[slowStage].approved].sort((a, b) => b.days - a.days).slice(0, 40)
@@ -141,12 +161,10 @@ function Body({ proc }) {
               <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={28} />
               <Tooltip {...TOOLTIP_STYLE} formatter={(v, n) => [fmtDays(v), n === 'avg' ? 'Average' : 'Median']} />
               <Legend iconType="circle" iconSize={8} formatter={v => legendFormatter(v === 'avg' ? 'Average' : 'Median')} />
-              <Bar dataKey="avg" radius={[4, 4, 0, 0]}>
-                {stageChart.map(s => <Cell key={s.stage} fill={s.color} />)}
+              <Bar dataKey="avg" fill={TEAL} radius={[4, 4, 0, 0]}>
                 <LabelList dataKey="avg" position="top" formatter={fmtD} style={{ fill: 'var(--tbl-fg)', fontSize: 11, fontWeight: 700 }} />
               </Bar>
-              <Bar dataKey="median" radius={[4, 4, 0, 0]}>
-                {stageChart.map(s => <Cell key={s.stage} fill={s.color} fillOpacity={0.45} />)}
+              <Bar dataKey="median" fill={ORANGE} radius={[4, 4, 0, 0]}>
                 <LabelList dataKey="median" position="top" formatter={fmtD} style={{ fill: 'var(--tbl-fg)', fontSize: 11, fontWeight: 700 }} />
               </Bar>
             </BarChart>
@@ -181,6 +199,26 @@ function Body({ proc }) {
       </div>
 
       <Panel
+        title="Approval time by month — REQ, PO and PPV"
+        subtitle="Average calendar days from sent for approval to final approval, by the month each document was first sent"
+      >
+        <ResponsiveContainer width="100%" height={280}>
+          <LineChart data={trend} margin={{ top: 20, right: 16, left: 0, bottom: 0 }}>
+            <CartesianGrid stroke={GRID_STROKE} vertical={false} />
+            <XAxis {...monthAxis('m')} />
+            <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={36} label={{ value: 'Days', angle: -90, position: 'insideLeft', style: { fill: 'var(--chart-axis)', fontSize: 10 } }} />
+            <Tooltip {...TOOLTIP_STYLE} labelFormatter={fmtMonth} formatter={(v, n, p) => [`${fmtDays(v)} · ${fmtInt(p.payload[`${p.dataKey}N`])} approved`, n]} />
+            <Legend iconType="circle" iconSize={8} formatter={legendFormatter} />
+            {STAGES.map(s => (
+              <Line key={s.key} type="monotone" dataKey={s.key} name={s.key === 'pr' ? 'REQ' : s.short} stroke={s.color} strokeWidth={2} dot={{ r: 3 }} connectNulls>
+                <LabelList dataKey={s.key} position="top" formatter={v => (v == null ? '' : fmtD(v))} style={{ fill: s.color, fontSize: 9, fontWeight: 700 }} />
+              </Line>
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      </Panel>
+
+      <Panel
         title="PR → PO cycle"
         subtitle={`Purchase orders created in the period from a requisition · ${fmtInt(timeline.length)} PO${timeline.length !== 1 ? 's' : ''} · average over the ${fmtInt(complete.length)} with every step complete${noPrHistory ? ` · ${fmtInt(noPrHistory)} more POs reference a requisition with no approval history` : ''}`}
       >
@@ -206,21 +244,25 @@ function Body({ proc }) {
         )}
         <DrillTable
           maxHeight={420}
+          minWidth={0}
           rows={timeline}
           emptyLabel="No purchase orders have been made from requisitions raised in this period."
           columns={[
             { key: 'pr', label: 'PR', align: 'left' },
-            { key: 'prRaised', label: 'PR sent', format: fmtDay },
-            { key: 'prAppr', label: 'PR approval (days)', format: (v, r) => (r.prPend ? '—' : fmtD(v)), color: r => (r.prAppr > 7 ? RED : 'var(--tbl-fg)') },
-            { key: 'prReleased', label: 'PR released', format: fmtDay },
+            { key: 'prRaised', label: 'PR sent', format: fmtDayShort },
+            { key: 'prAppr', label: 'PR appr. (d)', format: (v, r) => (r.prPend ? '—' : fmtD(v)), color: r => (r.prAppr > 7 ? RED : 'var(--tbl-fg)') },
+            { key: 'prReleased', label: 'PR released', format: fmtDayShort },
             { key: 'po', label: 'PO', align: 'left' },
-            { key: 'v', label: 'Vendor', align: 'left', format: v => truncateLabel(v, 24) },
-            { key: 'toPo', label: 'PR approved → PO sent (days)', format: fmtD },
-            { key: 'poAppr', label: 'PO approval (days)', format: (v, r) => (r.poPend ? 'pending' : fmtD(v)), color: r => (r.poAppr > 7 ? RED : 'var(--tbl-fg)') },
-            { key: 'poReleased', label: 'PO released', format: fmtDay },
-            { key: 'total', label: 'PR sent → PO released', format: fmtD },
+            { key: 'v', label: 'Vendor', align: 'left', format: v => truncateLabel(v, 20) },
+            { key: 'toPo', label: 'To PO (d)', format: fmtD },
+            { key: 'poAppr', label: 'PO appr. (d)', format: (v, r) => (r.poPend ? 'pending' : fmtD(v)), color: r => (r.poAppr > 7 ? RED : 'var(--tbl-fg)') },
+            { key: 'poReleased', label: 'PO released', format: fmtDayShort },
+            { key: 'total', label: 'Total (d)', format: fmtD },
           ]}
         />
+        <p className="text-[10px] text-muted mt-2 leading-snug">
+          (d) = calendar days. PR appr. = PR sent → PR released; To PO = PR released → PO sent for approval; PO appr. = PO sent → PO released; Total = PR sent → PO released.
+        </p>
       </Panel>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -233,15 +275,16 @@ function Body({ proc }) {
             columns={[
               { key: 'stage', label: 'Stage', align: 'left' },
               { key: 'no', label: 'Document', align: 'left', bold: false },
-              { key: 'waitFrom', label: 'Sent', format: v => fmtDay(dayOf(v)) },
-              { key: 'wait', label: 'Waiting (days)', format: fmtD, color: r => (r.wait > 14 ? RED : r.wait > 7 ? ORANGE : 'var(--tbl-fg)') },
+              { key: 'pw', label: 'Waiting on', align: 'left', bold: false, format: v => v || '—' },
+              { key: 'waitFrom', label: 'Sent', format: v => fmtDayShort(dayOf(v)) },
+              { key: 'wait', label: 'Waiting (d)', format: fmtD, color: r => (r.wait > 14 ? RED : r.wait > 7 ? ORANGE : 'var(--tbl-fg)') },
             ]}
           />
         </Panel>
 
         <Panel
           title="Slowest approvals"
-          subtitle="Approved documents, longest approval first"
+          subtitle="Approved documents, longest approval first · final approver from the approval entries"
           right={
             <div className="flex gap-1">
               {STAGES.map(s => (
@@ -263,10 +306,11 @@ function Body({ proc }) {
             emptyLabel="No approved documents in this period."
             columns={[
               { key: 'no', label: 'Document', align: 'left' },
-              { key: slowStage === 'pv' ? 'payTo' : slowStage === 'po' ? 'v' : 'desc', label: slowStage === 'pr' ? 'Description' : 'Payee', align: 'left', format: v => truncateLabel(v, 26) },
-              { key: 'sent', label: 'Sent', format: v => fmtDay(dayOf(v)) },
-              { key: 'appr', label: 'Approved', format: v => fmtDay(dayOf(v)) },
-              { key: 'rej', label: 'Rejected', format: v => (v ? `${v}×` : '—') },
+              { key: slowStage === 'pv' ? 'payTo' : slowStage === 'po' ? 'v' : 'desc', label: slowStage === 'pr' ? 'Description' : 'Payee', align: 'left', format: v => truncateLabel(v, 11) },
+              { key: 'sent', label: 'Sent', format: v => fmtDayShort(dayOf(v)) },
+              { key: 'appr', label: 'Approved', format: v => fmtDayShort(dayOf(v)) },
+              { key: 'fa', label: 'Approver', align: 'left', bold: false, format: v => v || '—' },
+              { key: 'rej', label: 'Rej.', format: v => (v ? `${v}×` : '—') },
               { key: 'days', label: 'Days', format: fmtD, color: r => (r.days > 14 ? RED : r.days > 7 ? ORANGE : 'var(--tbl-fg)') },
             ]}
           />

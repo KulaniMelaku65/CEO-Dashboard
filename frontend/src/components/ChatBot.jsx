@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { ai, departmentOverrides } from '../lib/api.js'
 import { renderMarkdown } from '../lib/markdown.jsx'
+import { APPROVAL_CHECKS, poApprovalCheck } from '../pages/procurement/shared.jsx'
 
 // Which top-level snapshot keys are relevant per page — without this, the context
 // was always built by JSON.stringify-ing the whole snapshot from the top and slicing
@@ -63,7 +64,7 @@ function stripHeavy(val) {
 // The procurement block carries raw PO/spend rows for the pages' own client-side filtering
 // (~600 KB) — far too large for chat context, and unnecessary for headline questions. This
 // boils it down to the aggregates a person would actually ask about, plus the data-quality
-// caveats (all POs open, DOA limits unset, ETB-only totals) so answers don't overstate.
+// caveats (all POs open, ETB-only totals) so answers don't overstate.
 function summarizeProcurement(p) {
   if (!p) return null
   const sum = (rows, f) => Math.round(rows.reduce((s, r) => s + (f(r) || 0), 0))
@@ -78,7 +79,7 @@ function summarizeProcurement(p) {
   const caveats = []
   if (foreign.length) caveats.push('ETB totals exclude foreign-currency POs (no FX rate available); those are listed separately in their own currency.')
   if (p.variance.totals.linesWithReceipt === 0 && p.variance.totals.linesWithInvoice === 0) caveats.push('Nothing is received or invoiced against any PO in Business Central, so every PO counts as open.')
-  if (!etb.some(r => r.unl || r.lim > 0)) caveats.push('No approver has a purchase approval limit set in Business Central, so DOA "breaches" are a setup gap, not confirmed breaches.')
+  caveats.push("DOA (delegation of authority) is checked from Business Central approval entries: the approval workflow creates one entry per approver a PO's amount requires, so a PO is compliant when released with every step Approved by people other than its requestor. Requestor = the PO's assigned user; approval limits are set in the approval workflows.")
   if (p.offContract?.onContractLines === 0) caveats.push('No PO line references a blanket order (contract), so 100% of spend counts as outside contract — a coverage gap in the data as much as a buying-behaviour finding.')
   if (p.vendorDelivery?.count) caveats.push('Vendor on-time delivery compares the receipt posting date with the expected receipt date only (promised/requested dates are blank); many receipts are booked at purchase time, so the overall on-time rate is optimistic — the late receipts are the reliable signal. No quality/returns data exists.')
   caveats.push('Purchase requisitions are Business Central purchase quotes; no PO feed carries a requisition reference, so PR-to-PO conversion cannot be calculated.')
@@ -95,7 +96,10 @@ function summarizeProcurement(p) {
       valueInclVatETB: sum(etb, r => r.vat),
       byStatus: group(etb, r => r.st, r => r.amt),
       topVendors: group(etb, r => r.v || r.vn, r => r.amt),
-      pendingApproval: group(etb.filter(r => r.st === 'Pending Approval'), r => r.ap, r => r.amt),
+      pendingApprovalByRequestor: group(etb.filter(r => r.st === 'Pending Approval'), r => r.ap, r => r.amt),
+      waitingOnApprover: group(etb.filter(r => r.pw), r => r.pw, r => r.amt),
+      approvalChecks: group(etb, r => APPROVAL_CHECKS[poApprovalCheck(r)].label, r => r.amt, 10),
+      approversByValueApproved: group(etb.flatMap(r => (r.apr || []).map(u => ({ u, amt: r.amt }))), r => r.u, r => r.amt),
       foreignCurrency: group(foreign, r => r.cur, r => r.amt),
     },
     variance: p.variance.totals,

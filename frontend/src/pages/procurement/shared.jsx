@@ -28,6 +28,9 @@ export function fmtMoney(v, cur = 'ETB', dec = 1) {
   const s = abs >= 1e9 ? `${(v / 1e9).toFixed(dec)}B` : abs >= 1e6 ? `${(v / 1e6).toFixed(dec)}M` : abs >= 1e3 ? `${(v / 1e3).toFixed(dec)}K` : v.toFixed(0)
   return `${cur} ${s}`
 }
+// Chart value labels: Recharts wraps label text at spaces when the bar is short, so
+// "ETB 7.8M" breaks over two lines — non-breaking spaces keep a label on one line.
+export const nb = s => (s == null ? '' : String(s).replace(/ /g, '\u00A0'))
 // Props for a month-category XAxis. Rotated so 13-20 monthly labels stay legible instead of
 // running into each other at typical chart widths.
 export const monthAxis = dataKey => ({
@@ -36,6 +39,8 @@ export const monthAxis = dataKey => ({
 })
 export const fmtInt = n => (n == null || isNaN(n) ? '—' : Number(n).toLocaleString())
 export const fmtDay = d => (d ? new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—')
+// Compact "02 Dec 26" for narrow tables, where the full year makes columns overflow.
+export const fmtDayShort = d => (d ? `${d.slice(8, 10)} ${MONTH_ABBR[Number(d.slice(5, 7)) - 1]} ${d.slice(2, 4)}` : '—')
 const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 // Fixed 3-letter months — toLocaleDateString('en-GB') renders September as "Sept", which
 // makes the axis labels uneven and crowds the right-hand end of a 13-month chart.
@@ -392,3 +397,32 @@ export function useSelection() {
 }
 
 export function legendFormatter(v) { return <span style={{ color: 'var(--tbl-fg-muted)', fontSize: 11 }}>{v}</span> }
+
+// ── PO approval check (DOA) ──────────────────────────────────────────────────────
+// Read from Business Central's approval entries (the PO's own approval). The workflow
+// creates one entry per required approver when a PO is sent, so the latest round's steps
+// are the chain its amount required: Approved = signed off, Open = that approver must
+// approve or reject now, Created = not reached yet (turns Open once the earlier sequence
+// approves), Rejected / Canceled. A PO is compliant when it was released with every step
+// of that chain Approved, by approvers other than its requestor.
+export const APPROVAL_CHECKS = {
+  noRecord:   { label: 'Released without an approval record', exception: true },
+  incomplete: { label: 'Released before every approver signed off', exception: true },
+  self:       { label: 'Approved by its own requestor or sender', exception: true },
+  reopened:   { label: 'Reopened after approval', exception: true },
+  waiting:    { label: 'Waiting on an approver' },
+  rejected:   { label: 'Rejected — back with the requestor' },
+  notSent:    { label: 'Not sent for approval yet' },
+  approved:   { label: 'Fully approved' },
+}
+export function poApprovalCheck(r) {
+  const steps = r.steps || []
+  const apr = r.apr || []
+  if ((r.ap && apr.includes(r.ap)) || (r.snd && apr.includes(r.snd))) return 'self'
+  if (r.st === 'Released') return !steps.length ? 'noRecord' : steps.some(s => s.st !== 'Approved') ? 'incomplete' : 'approved'
+  if (steps.some(s => s.st === 'Open')) return 'waiting'
+  if (!steps.length) return 'notSent'
+  if (steps.every(s => s.st === 'Approved')) return 'reopened'
+  if (steps.some(s => s.st === 'Rejected')) return 'rejected'
+  return 'notSent'
+}
