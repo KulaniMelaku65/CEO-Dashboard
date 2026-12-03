@@ -55,24 +55,26 @@ function Body({ proc, data }) {
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <Panel title="By budget" subtitle="Programme budgets carrying these commitments">
           <DrillTable
+            minWidth={0}
             rows={c.byBudget}
             columns={[
               { key: 'budget', label: 'Budget', align: 'left' },
               { key: 'n', label: 'Entries' },
-              { key: 'lcy', label: 'Committed (ETB)', format: v => Math.round(v).toLocaleString() },
-              { key: 'usd', label: 'Committed (USD)', format: v => Math.round(v).toLocaleString() },
+              { key: 'lcy', label: 'ETB', format: v => fmtMoney(v, '', 2).trim() },
+              { key: 'usd', label: 'USD', format: v => fmtMoney(v, '', 2).trim() },
             ]}
           />
         </Panel>
         <Panel title="Largest source documents" subtitle="Top 25 by ETB committed">
           <DrillTable
             maxHeight={320}
+            minWidth={0}
             rows={c.topDocs}
             columns={[
               { key: 'doc', label: 'Source document', align: 'left' },
               { key: 'n', label: 'Entries' },
-              { key: 'lcy', label: 'ETB', format: v => Math.round(v).toLocaleString() },
-              { key: 'usd', label: 'USD', format: v => Math.round(v).toLocaleString() },
+              { key: 'lcy', label: 'ETB', format: v => fmtMoney(v, '', 2).trim() },
+              { key: 'usd', label: 'USD', format: v => fmtMoney(v, '', 2).trim() },
             ]}
           />
         </Panel>

@@ -1,137 +1,255 @@
 import { useMemo, useState } from 'react'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LabelList } from 'recharts'
 import {
   NAVY, TEAL, ORANGE, RED, DTEAL, BLUE, AXIS_TICK, GRID_STROKE, TOOLTIP_STYLE,
-  fmtMoney, fmtInt, fmtDay, truncateLabel, sumBy, groupBy, daysBetween,
+  fmtMoney, fmtInt, fmtDayShort, truncateLabel, sumBy, daysBetween, nb, APPROVAL_CHECKS, poApprovalCheck,
   Kpi, Panel, Notice, PageHeader, DrillTable, ProcData, ForeignNote,
 } from './shared.jsx'
 
+const PURPLE = '#7A2E8A'
+const VALUE_LABEL = { fill: 'var(--tbl-fg)', fontSize: 10, fontWeight: 700 }
+const STEP_STYLE = {
+  Approved: { mark: '✓', color: TEAL },
+  Open:     { mark: '●', color: ORANGE },
+  Created:  { mark: '○', color: 'var(--tbl-fg-muted)' },
+  Rejected: { mark: '✕', color: RED },
+  Canceled: { mark: '–', color: 'var(--tbl-fg-muted)' },
+}
+const CHECK_COLOR = { noRecord: RED, incomplete: RED, self: PURPLE, reopened: PURPLE, waiting: ORANGE, rejected: RED, notSent: 'var(--tbl-fg-muted)', approved: TEAL }
+
+// One PO's approval chain in sequence: ✓ approved, ● open (must act now), ○ created (not
+// reached yet), ✕ rejected, – canceled.
+function Chain({ steps }) {
+  if (!steps?.length) return <span className="text-muted">No approval entries</span>
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5">
+      {steps.map((s, i) => {
+        const st = STEP_STYLE[s.st] || STEP_STYLE.Created
+        return (
+          <span key={i} className="whitespace-nowrap" title={`Step ${s.s}: ${s.u} — ${s.st}${s.at ? ` (${s.at})` : ''}`}>
+            {i > 0 && <span className="text-muted mr-1">→</span>}
+            <span style={{ color: st.color, fontWeight: 700 }}>{st.mark}</span> <span style={{ color: s.st === 'Open' ? ORANGE : undefined }}>{s.u}</span>
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
+// DOA compliance from Business Central's approval entries: each PO's workflow writes one
+// entry per required approver, so whether every step was approved — by people other than
+// the requestor — is the check (see poApprovalCheck in shared.jsx). No approval-limit setup
+// is involved: the limits live in the approval workflows' amount conditions.
 function Body({ proc }) {
-  const [pendingOnly, setPendingOnly] = useState(false)
+  const [view, setView] = useState('exceptions')
   const asOf = proc.asOfDate || new Date().toISOString().slice(0, 10)
   const all = proc.po.rows
+  const hasSteps = all.some(r => Array.isArray(r.steps))
   const etb = useMemo(() => all.filter(r => r.cur === 'ETB'), [all])
 
-  // A PO breaches delegation of authority when its value exceeds the approver's purchase
-  // approval limit — unless that approver has unlimited approval or is an approval administrator.
-  const withFlag = useMemo(() => etb.map(r => ({ ...r, breach: !r.unl && !r.adm && r.amt > (r.lim || 0) })), [etb])
-  const breaches = withFlag.filter(r => r.breach)
-  const pending = withFlag.filter(r => r.st === 'Pending Approval')
+  const rows = useMemo(() => etb.map(r => {
+    const open = (r.steps || []).find(s => s.st === 'Open')
+    return { ...r, check: poApprovalCheck(r), wait: open?.at ? Math.max(0, daysBetween(open.at, asOf)) : null }
+  }), [etb, asOf])
+  const by = k => rows.filter(r => r.check === k)
+  const exceptions = rows.filter(r => APPROVAL_CHECKS[r.check].exception)
+  const waiting = by('waiting')
+  const approvedRows = by('approved')
 
   const approvers = useMemo(() => {
     const m = new Map()
-    withFlag.forEach(r => {
-      const a = m.get(r.ap) || { ap: r.ap, n: 0, total: 0, max: 0, lim: r.lim, unl: r.unl, adm: r.adm, pending: 0, breaches: 0 }
-      a.n++; a.total += r.amt; a.max = Math.max(a.max, r.amt)
-      if (r.st === 'Pending Approval') a.pending++
-      if (r.breach) a.breaches++
-      m.set(r.ap, a)
+    const get = u => { if (!m.has(u)) m.set(u, { u, n: 0, nFinal: 0, total: 0, rejected: 0, waiting: 0, oldest: 0 }); return m.get(u) }
+    rows.forEach(r => {
+      ;(r.apr || []).forEach(u => { const a = get(u); a.n++; a.total += r.amt; if (u === r.fa) a.nFinal++ })
+      ;(r.rb || []).forEach(u => { get(u).rejected++ })
+      if (r.check === 'waiting') (r.pw || '').split(', ').filter(Boolean).forEach(u => { const a = get(u); a.waiting++; a.oldest = Math.max(a.oldest, r.wait || 0) })
     })
     return [...m.values()].sort((a, b) => b.total - a.total)
-  }, [withFlag])
+  }, [rows])
+  const waitingByApprover = approvers.filter(a => a.waiting).map(a => ({
+    ...a, value: sumBy(waiting.filter(r => (r.pw || '').split(', ').includes(a.u)), r => r.amt),
+  })).sort((a, b) => b.waiting - a.waiting).map(a => ({ ...a, label: `${a.waiting} · ${fmtMoney(a.value)}` }))
 
-  const limitsConfigured = approvers.filter(a => a.lim > 0 || a.unl).length
-  const allZero = approvers.length > 0 && approvers.every(a => !a.lim && !a.unl)
-  const byBand = groupBy(withFlag, r => (r.amt >= 5e6 ? '5M+' : r.amt >= 1e6 ? '1M-5M' : r.amt >= 250e3 ? '250K-1M' : r.amt >= 50e3 ? '50K-250K' : '<50K'), r => r.amt)
-  const BAND_ORDER = ['<50K', '50K-250K', '250K-1M', '1M-5M', '5M+']
-  const bandData = BAND_ORDER.map(k => byBand.find(b => b.key === k) || { key: k, n: 0, total: 0 })
+  const requestors = useMemo(() => {
+    const m = new Map()
+    rows.forEach(r => {
+      const k = r.ap || '(none)'
+      const a = m.get(k) || { u: k, n: 0, total: 0, waiting: 0, rejected: 0, exceptions: 0 }
+      a.n++; a.total += r.amt
+      if (r.check === 'waiting') a.waiting++
+      if (r.rej) a.rejected++
+      if (APPROVAL_CHECKS[r.check].exception) a.exceptions++
+      m.set(k, a)
+    })
+    return [...m.values()].sort((a, b) => b.total - a.total)
+  }, [rows])
 
-  const listRows = [...(pendingOnly ? pending : withFlag)].sort((a, b) => b.amt - a.amt).slice(0, 40)
+  const VIEWS = {
+    exceptions: [exceptions, 'Approval exceptions'],
+    waiting: [waiting, 'Waiting on an approver now'],
+    rejected: [by('rejected'), 'Rejected — back with the requestor'],
+    all: [rows, 'All purchase orders'],
+  }
+  const toggle = v => setView(cur => (cur === v ? 'exceptions' : v))
+  const [viewRows, viewTitle] = VIEWS[view]
+  const listRows = [...viewRows].sort((a, b) => (view === 'waiting' ? (b.wait || 0) - (a.wait || 0) : b.amt - a.amt)).slice(0, 60)
+  const exceptionBreakdown = Object.entries(APPROVAL_CHECKS).filter(([, c]) => c.exception).map(([k, c]) => `${c.label}: ${fmtInt(by(k).length)}`).join(' · ')
 
   return (
     <div className="space-y-4">
-      {allZero && (
-        <Notice tone="warn" title="Approval limits are not configured in Business Central — treat these flags as a setup gap, not confirmed breaches">
-          All <strong>{approvers.length}</strong> approvers show a purchase approval limit of <strong>0</strong> and none has unlimited approval, so a strict
-          check flags every PO except those handled by an approval administrator ({fmtInt(withFlag.filter(r => r.adm).length)} POs). Fill in each user's
-          purchase amount approval limit in Business Central's User Setup and this report will start separating genuine breaches from normal approvals.
+      {!hasSteps && (
+        <Notice tone="warn" title="Approval chains aren't in this snapshot yet">
+          Each PO's approval chain is read from Business Central's approval entries and is added on the next sync. Refresh to run one.
         </Notice>
       )}
-      {all.every(r => r.ap === r.asg) && (
-        <Notice tone="info" title="Approver and assigned user are identical on every PO">
-          This endpoint returns the same user as both the assigned user and the approver for all {fmtInt(all.length)} POs, so it shows who is <em>set up</em> to approve a PO,
-          not who actually approved it. A true segregation-of-duties check (creator ≠ approver) needs the approval-entry history.
-        </Notice>
-      )}
+      <Notice tone="info" title="How delegation of authority is checked">
+        The approval limits live in Business Central's approval workflows: when a PO is sent for approval, the workflow creates one approval entry for every
+        approver its amount requires, in sequence. So each PO's entries are its required chain — <strong style={{ color: TEAL }}>✓ Approved</strong>,{' '}
+        <strong style={{ color: ORANGE }}>● Open</strong> (that approver must approve or reject now), <strong>○ Created</strong> (not reached yet; it opens once the
+        earlier approvers sign off), <strong style={{ color: RED }}>✕ Rejected</strong>. A PO is compliant when it was released with every step approved, by
+        people other than its requestor. <strong>Requestor</strong> = the user assigned to the PO.
+      </Notice>
       <ForeignNote rows={all} />
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        <Kpi label="Purchase orders" value={fmtInt(withFlag.length)} sub={fmtMoney(sumBy(withFlag, r => r.amt))} accent={NAVY} />
-        <Kpi label="Above approver's limit" value={fmtInt(breaches.length)} sub={fmtMoney(sumBy(breaches, r => r.amt))} accent={RED} />
-        <Kpi label="Approvers with a limit set" value={`${limitsConfigured} of ${approvers.length}`} sub="Limit > 0 or unlimited" accent={limitsConfigured ? DTEAL : ORANGE} />
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <Kpi label="Purchase orders" value={fmtInt(rows.length)} sub={fmtMoney(sumBy(rows, r => r.amt))} accent={NAVY} />
+        <Kpi label="Fully approved" value={fmtInt(approvedRows.length)} sub={`${rows.length ? Math.round((approvedRows.length / rows.length) * 100) : 0}% · every step approved`} accent={DTEAL} />
         <Kpi
-          label="Pending approval"
-          value={fmtInt(pending.length)}
-          sub={fmtMoney(sumBy(pending, r => r.amt))}
-          accent={ORANGE}
-          onClick={() => setPendingOnly(p => !p)}
-          selected={pendingOnly}
+          label="Approval exceptions"
+          value={fmtInt(exceptions.length)}
+          sub={exceptions.length ? fmtMoney(sumBy(exceptions, r => r.amt)) : 'None — every released PO fully approved'}
+          accent={exceptions.length ? RED : TEAL}
+          onClick={() => toggle('exceptions')}
+          selected={view === 'exceptions'}
         />
-        <Kpi label="Approval administrators" value={fmtInt(approvers.filter(a => a.adm).length)} sub={`${fmtInt(withFlag.filter(r => r.adm).length)} POs`} accent={BLUE} />
+        <Kpi
+          label="Waiting on an approver"
+          value={fmtInt(waiting.length)}
+          sub={waiting.length ? `${fmtMoney(sumBy(waiting, r => r.amt))} · longest ${Math.max(...waiting.map(r => r.wait || 0))} days` : 'Nothing pending'}
+          accent={ORANGE}
+          onClick={() => toggle('waiting')}
+          selected={view === 'waiting'}
+        />
+        <Kpi
+          label="Rejected — with requestor"
+          value={fmtInt(by('rejected').length)}
+          sub={`${fmtInt(rows.filter(r => r.rej).length)} POs rejected at least once`}
+          accent={PURPLE}
+          onClick={() => toggle('rejected')}
+          selected={view === 'rejected'}
+        />
+        <Kpi label="Approvers" value={fmtInt(approvers.filter(a => a.n).length)} sub={`${fmtInt(new Set(approvedRows.map(r => r.fa)).size)} as final approver`} accent={BLUE} />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <Panel title="POs by value band" subtitle="How much of the order book sits at each approval-relevant size">
-          <ResponsiveContainer width="100%" height={240}>
-            <BarChart data={bandData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid stroke={GRID_STROKE} vertical={false} />
-              <XAxis dataKey="key" tick={AXIS_TICK} axisLine={false} tickLine={false} />
-              <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={40} allowDecimals={false} />
-              <Tooltip {...TOOLTIP_STYLE} formatter={(v, name, p) => (name === 'n' ? [`${fmtInt(v)} POs · ${fmtMoney(p.payload.total)}`, 'POs'] : [v, name])} />
-              <Bar dataKey="n" name="n" fill={TEAL} radius={[4, 4, 0, 0]} />
+        <Panel title="Approvers by value approved" subtitle="Top 10 · value of the POs each user approved (a PO counts for every approver in its chain)">
+          <ResponsiveContainer width="100%" height={260}>
+            <BarChart data={approvers.filter(a => a.n).slice(0, 10)} layout="vertical" margin={{ top: 4, right: 64, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke={GRID_STROKE} horizontal={false} />
+              <XAxis type="number" tick={AXIS_TICK} axisLine={false} tickLine={false} tickFormatter={v => fmtMoney(v, '').trim()} />
+              <YAxis type="category" dataKey="u" width={110} interval={0} tick={AXIS_TICK} axisLine={false} tickLine={false} />
+              <Tooltip {...TOOLTIP_STYLE} formatter={(v, _n, p) => [`${fmtMoney(v)} · ${p.payload.n} POs · final approver on ${p.payload.nFinal}`, 'Approved']} />
+              <Bar dataKey="total" fill={TEAL} radius={[0, 4, 4, 0]}>
+                <LabelList dataKey="total" position="right" formatter={v => nb(fmtMoney(v))} style={VALUE_LABEL} />
+              </Bar>
             </BarChart>
           </ResponsiveContainer>
         </Panel>
 
-        <Panel title="Approvers by value approved" subtitle="Top 10">
-          <ResponsiveContainer width="100%" height={240}>
-            <BarChart data={approvers.slice(0, 10)} layout="vertical" margin={{ top: 4, right: 24, left: 0, bottom: 0 }}>
-              <CartesianGrid stroke={GRID_STROKE} horizontal={false} />
-              <XAxis type="number" tick={AXIS_TICK} axisLine={false} tickLine={false} tickFormatter={v => fmtMoney(v, '').trim()} />
-              <YAxis type="category" dataKey="ap" width={110} interval={0} tick={AXIS_TICK} axisLine={false} tickLine={false} />
-              <Tooltip {...TOOLTIP_STYLE} formatter={(v, _n, p) => [`${fmtMoney(v)} · ${p.payload.n} POs`, 'Value']} />
-              <Bar dataKey="total" fill={ORANGE} radius={[0, 4, 4, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
+        <Panel title="Waiting on approver now" subtitle="POs whose current (Open) step is with each approver · label = POs · value">
+          {!waitingByApprover.length ? (
+            <p className="text-xs text-muted py-6 text-center">Nothing is waiting on an approver.</p>
+          ) : (
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={waitingByApprover} layout="vertical" margin={{ top: 4, right: 96, left: 0, bottom: 0 }}>
+                <CartesianGrid stroke={GRID_STROKE} horizontal={false} />
+                <XAxis type="number" tick={AXIS_TICK} axisLine={false} tickLine={false} allowDecimals={false} />
+                <YAxis type="category" dataKey="u" width={110} interval={0} tick={AXIS_TICK} axisLine={false} tickLine={false} />
+                <Tooltip {...TOOLTIP_STYLE} formatter={(v, _n, p) => [`${v} POs · ${fmtMoney(p.payload.value)} · oldest ${p.payload.oldest} days`, 'Waiting']} />
+                <Bar dataKey="waiting" fill={ORANGE} radius={[0, 4, 4, 0]}>
+                  <LabelList dataKey="label" position="right" formatter={nb} style={VALUE_LABEL} />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          )}
         </Panel>
       </div>
 
-      <Panel title="Approvers" subtitle="Approval limit as configured in Business Central">
-        <DrillTable
-          maxHeight={360}
-          rows={approvers}
-          columns={[
-            { key: 'ap', label: 'Approver', align: 'left' },
-            { key: 'n', label: 'POs' },
-            { key: 'total', label: 'Total value', format: v => Math.round(v).toLocaleString() },
-            { key: 'max', label: 'Largest PO', format: v => Math.round(v).toLocaleString() },
-            { key: 'lim', label: 'Approval limit', format: (v, r) => (r.unl ? 'Unlimited' : v ? Math.round(v).toLocaleString() : 'Not set'), color: r => (!r.unl && !r.lim ? ORANGE : 'var(--tbl-fg)') },
-            { key: 'adm', label: 'Administrator', format: v => (v ? 'Yes' : '—') },
-            { key: 'pending', label: 'Pending' },
-            { key: 'breaches', label: 'Above limit', color: r => (r.breaches ? RED : 'var(--tbl-fg)') },
-          ]}
-        />
-      </Panel>
+      <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
+        <div className="xl:col-span-3">
+          <Panel title="Approvers" subtitle="POs = approved at any step · Final = as last approver · Rejected = POs they rejected · Waiting = POs open with them now (oldest, in days)">
+            <DrillTable
+              maxHeight={360}
+              minWidth={0}
+              rows={approvers}
+              emptyLabel="No approvals in this period."
+              columns={[
+                { key: 'u', label: 'Approver', align: 'left' },
+                { key: 'n', label: 'POs' },
+                { key: 'nFinal', label: 'Final' },
+                { key: 'total', label: 'Value', format: v => fmtMoney(v, '').trim() },
+                { key: 'rejected', label: 'Rejected', color: r => (r.rejected ? PURPLE : 'var(--tbl-fg)') },
+                { key: 'waiting', label: 'Waiting', format: (v, r) => (v ? `${v} (${r.oldest}d)` : '—'), color: r => (r.waiting ? ORANGE : 'var(--tbl-fg)') },
+              ]}
+            />
+          </Panel>
+        </div>
+        <div className="xl:col-span-2">
+          <Panel title="Requestors" subtitle="User assigned to each PO · Rej. = POs rejected at least once · Flagged = approval exceptions">
+            <DrillTable
+              maxHeight={360}
+              minWidth={0}
+              rows={requestors}
+              columns={[
+                { key: 'u', label: 'Requestor', align: 'left' },
+                { key: 'n', label: 'POs' },
+                { key: 'total', label: 'Value', format: v => fmtMoney(v, '').trim() },
+                { key: 'waiting', label: 'Waiting' },
+                { key: 'rejected', label: 'Rej.' },
+                { key: 'exceptions', label: 'Flagged', format: v => (v ? v : '—'), color: r => (r.exceptions ? RED : 'var(--tbl-fg)') },
+              ]}
+            />
+          </Panel>
+        </div>
+      </div>
 
       <Panel
-        title={pendingOnly ? 'POs pending approval' : 'Largest purchase orders'}
-        subtitle={`${fmtInt(pendingOnly ? pending.length : withFlag.length)} POs · showing the 40 largest`}
-        right={pendingOnly && <button onClick={() => setPendingOnly(false)} className="text-[11px] font-bold px-3 py-1.5 rounded-lg border border-border text-muted hover:text-ink">Show all</button>}
+        title={viewTitle}
+        subtitle={view === 'exceptions'
+          ? `${exceptionBreakdown} · click a tile above to switch list`
+          : `${fmtInt(viewRows.length)} POs · showing ${view === 'waiting' ? 'the longest waits' : 'the largest'} first · click a tile above to switch list`}
+        right={
+          <div className="flex gap-1">
+            {[['exceptions', 'Exceptions'], ['waiting', 'Waiting'], ['rejected', 'Rejected'], ['all', 'All']].map(([k, l]) => (
+              <button
+                key={k}
+                onClick={() => setView(k)}
+                className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border transition-colors ${view === k ? 'bg-navy text-white border-navy' : 'border-border text-muted hover:text-ink'}`}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+        }
       >
         <DrillTable
-          maxHeight={420}
+          maxHeight={460}
+          minWidth={0}
           rows={listRows}
+          emptyLabel={view === 'exceptions' ? 'No exceptions — every released PO was approved by its full chain, and no one approved their own PO.' : 'No purchase orders match.'}
           columns={[
             { key: 'no', label: 'PO', align: 'left' },
-            { key: 'v', label: 'Vendor', align: 'left', format: (v, r) => truncateLabel(v || r.vn, 30) },
-            { key: 'ap', label: 'Approver' },
-            { key: 'st', label: 'Status', color: r => (r.st === 'Pending Approval' ? ORANGE : 'var(--tbl-fg)') },
-            { key: 'od', label: 'Ordered', format: fmtDay },
-            { key: 'age', label: 'Days open', format: (_v, r) => (r.od ? daysBetween(r.od, asOf) : '—') },
+            { key: 'v', label: 'Vendor', align: 'left', format: (v, r) => truncateLabel(v || r.vn, 22) },
+            { key: 'ap', label: 'Requestor', align: 'left', bold: false },
+            { key: 'steps', label: 'Approval chain', align: 'left', bold: false, wrap: true, format: v => <Chain steps={v} /> },
+            { key: 'od', label: 'Ordered', format: fmtDayShort },
             { key: 'amt', label: 'Amount (ETB)', format: v => Math.round(v).toLocaleString() },
-            { key: 'breach', label: 'Vs limit', format: (v, r) => (r.adm ? 'Admin' : v ? 'Above' : 'Within'), color: r => (r.breach ? RED : 'var(--tbl-fg)') },
+            { key: 'check', label: 'Result', format: (v, r) => (v === 'waiting' && r.wait != null ? `Waiting ${r.wait}d` : APPROVAL_CHECKS[v].label), color: r => CHECK_COLOR[r.check] },
           ]}
         />
+        <p className="text-[10px] text-muted mt-2 leading-snug">
+          ✓ approved · ● open — must approve or reject now · ○ created — not reached yet · ✕ rejected · – canceled. Hover a name for the step number and date.
+        </p>
       </Panel>
     </div>
   )
@@ -140,7 +258,7 @@ function Body({ proc }) {
 export default function DoaBreach({ data }) {
   return (
     <div className="space-y-4">
-      <PageHeader category="Compliance" title="Procurement DOA Breach Report" subtitle="Purchase orders against approvers' delegation-of-authority limits" asOf={data?.asOf} />
+      <PageHeader category="Compliance" title="Procurement DOA Breach Report" subtitle="Purchase orders against their approval workflow — was every required approver's sign-off given?" asOf={data?.asOf} />
       <ProcData data={data} need="doa">{proc => <Body proc={proc} />}</ProcData>
     </div>
   )

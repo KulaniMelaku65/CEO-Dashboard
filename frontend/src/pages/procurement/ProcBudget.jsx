@@ -80,12 +80,13 @@ function Body({ proc, data }) {
           </ResponsiveContainer>
         </Panel>
 
-        <Panel title={`By ${b.dimLabel.toLowerCase()}`} subtitle="Top 15 by allocation">
+        <Panel title={`By ${b.dimLabel.toLowerCase()}`} subtitle={`Top 15 by allocation · ${b.currency}`}>
           <DrillTable
             maxHeight={280}
+            minWidth={0}
             rows={b.byDim.map(d => ({ ...d, name: unitName(d.unit), pct: d.allocated ? (d.committed / d.allocated) * 100 : null }))}
             columns={[
-              { key: 'name', label: b.dimLabel, align: 'left', format: v => truncateLabel(v, 26) },
+              { key: 'name', label: b.currency === 'USD' ? 'Intervention' : 'Business unit', align: 'left', wrap: true },
               { key: 'allocated', label: 'Allocated', format: v => Math.round(v).toLocaleString() },
               { key: 'committed', label: 'Committed', format: v => Math.round(v).toLocaleString() },
               { key: 'pct', label: 'Used', format: v => (v == null ? '—' : `${v.toFixed(0)}%`), color: r => utilColor(r.pct) },

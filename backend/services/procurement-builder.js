@@ -29,8 +29,8 @@ function cachedBc(name, bypassCache, query = '') {
 //    foreign-currency invoice apart and convert it.
 const SUPPORT_FEEDS = {
   // Two fetches — BC's OData rejects startswith() combined with `or` in one filter.
-  approvals:       ['essApprovalEntries', "?$filter=documentType eq 'Quote' or documentType eq 'Order'&$select=entryNo,documentNo,sequenceNo,status,dateTimeSentForApproval,lastDateTimeModified"],
-  ppvApprovals:    ['essApprovalEntries', "?$filter=startswith(documentNo,'PPV')&$select=entryNo,documentNo,sequenceNo,status,dateTimeSentForApproval,lastDateTimeModified"],
+  approvals:       ['essApprovalEntries', "?$filter=documentType eq 'Quote' or documentType eq 'Order'&$select=entryNo,documentNo,sequenceNo,status,approverId,senderId,dateTimeSentForApproval,lastDateTimeModified"],
+  ppvApprovals:    ['essApprovalEntries', "?$filter=startswith(documentNo,'PPV')&$select=entryNo,documentNo,sequenceNo,status,approverId,senderId,dateTimeSentForApproval,lastDateTimeModified"],
   orderLinks:      ['purchaseDocuments', "?$filter=documentType eq 'Order'&$select=number,quoteNumber"],
   ppv:             ['KFT_Direct_Pay_Vouchers', "?$filter=startswith(voucherNo,'PPV')"],
   invoiceCurrency: ['VendorLedgerEntries', "?$filter=Document_Type eq 'Invoice'&$select=Document_No,Currency_Code,Amount,Amount_LCY"],
@@ -128,9 +128,9 @@ async function buildProcurement(asOfDate, bypassCache = true) {
       cur: normCur(r.currencyCode), amt: round2(r.amount), vat: round2(r.amountInclVAT),
       bu: r.globalDim2 || '', dim1: r.globalDim1 || '',
       rec: !!r.completelyReceived, inv: !!r.partiallyInvoiced, rni: round2(a?.amtRcdNotInvoicedLCY),
+      // The DOA feed's approverId is the PO's assigned user (the requestor), not who approved
+      // it — the actual approvers come from the approval entries (apr/steps below).
       ap: d?.approverId || '', asg: d?.assignedUserId || '',
-      lim: d ? d.purchaseAmountApprovalLimit : null,
-      unl: !!d?.unlimitedPurchaseApproval, adm: !!d?.approvalAdministrator,
     };
   });
 
@@ -266,6 +266,14 @@ async function buildProcurement(asOfDate, bypassCache = true) {
   // page can filter client-side. The pending-approval feed has no currency field of its own,
   // so it's looked up from the matching requisition.
   const trim = s => (s || '').trim();
+  // Each approval entry: `approverId` = the user who approves that step, `senderId` = the
+  // user who sent the document for approval (e.g. PO_001112: sent by MSHIFERAW, approved in
+  // sequence by AKOONTZ, MTRUNEH, HABDULMALIK, KMUSSA). Note the PO/DOA feed's own
+  // `approverId` is NOT this — it's the PO's assigned user (the requestor).
+  // Normalised once here: `by` = approver of the step, `from` = who sent it.
+  const normApproval = a => ({ ...a, by: trim(a.approverId), from: trim(a.senderId) });
+  fetched.approvals = fetched.approvals.map(normApproval);
+  fetched.ppvApprovals = fetched.ppvApprovals.map(normApproval);
   const apByDoc = new Map();
   [...fetched.approvals, ...fetched.ppvApprovals].forEach(a => { if (!apByDoc.has(a.documentNo)) apByDoc.set(a.documentNo, []); apByDoc.get(a.documentNo).push(a); });
   const day = t => (t && !BC_BLANK_DATE.test(t) ? t.slice(0, 10) : null);
@@ -296,6 +304,16 @@ async function buildProcurement(asOfDate, bypassCache = true) {
         start: e.map(a => ts(a.dateTimeSentForApproval)).filter(Boolean).sort()[0] || null,
         end: e.map(a => ts(a.lastDateTimeModified)).filter(Boolean).sort().pop() || null,
         outcome,
+        // Approvers who approved, in sequence order; who rejected; who it's waiting on.
+        approvedBy: e.filter(a => a.status === 'Approved' && a.by).sort((a, b) => a.sequenceNo - b.sequenceNo).map(a => a.by),
+        rejectedBy: e.filter(a => a.status === 'Rejected' && a.by).map(a => a.by),
+        // Open = the approver who must approve or reject now; Created = not reached yet
+        // (it turns Open once every earlier step in the sequence has approved).
+        waitingOn: e.filter(a => a.status === 'Open' && a.by).map(a => a.by),
+        // Every step of the round in sequence order: the chain the workflow required.
+        steps: [...e].sort((a, b) => a.sequenceNo - b.sequenceNo || a.entryNo - b.entryNo)
+          .map(a => ({ s: a.sequenceNo, u: a.by, st: a.status, at: day(a.lastDateTimeModified) })),
+        from: e.find(a => a.from)?.from || '',
       };
     });
   };
@@ -304,14 +322,23 @@ async function buildProcurement(asOfDate, bypassCache = true) {
   //   appr  = final approval, when the last round was fully approved
   //   pend  = the last round is still waiting on an approver; `waitFrom` = when it started
   //   rej   = rounds that ended in a rejection
+  //   apr   = approvers of the final approved round, in sequence order; fa = final approver
+  //   pw    = who a pending round is waiting on; rb = who rejected (any round)
+  //   snd   = who sent the latest round for approval
   const timingOf = rounds => {
-    if (!rounds.length) return { sent: null, appr: null, pend: false, waitFrom: null, rej: 0 };
+    if (!rounds.length) return { sent: null, appr: null, pend: false, waitFrom: null, rej: 0, apr: [], fa: '', pw: '', rb: [], snd: '', steps: [], rounds: 0 };
     const last = rounds[rounds.length - 1];
+    const apr = last.outcome === 'approved' ? [...new Set(last.approvedBy)] : [];
     return {
       sent: rounds[0].start,
       appr: last.outcome === 'approved' ? last.end : null,
       pend: last.outcome === 'pending', waitFrom: last.outcome === 'pending' ? last.start : null,
       rej: rounds.filter(r => r.outcome === 'rejected').length,
+      apr, fa: apr[apr.length - 1] || '',
+      pw: last.outcome === 'pending' ? [...new Set(last.waitingOn)].join(', ') : '',
+      rb: [...new Set(rounds.flatMap(r => r.rejectedBy))],
+      snd: last.from,
+      steps: last.steps, rounds: rounds.length,
     };
   };
   const approvalTiming = no => timingOf(roundsOf(no));
@@ -450,8 +477,21 @@ async function buildProcurement(asOfDate, bypassCache = true) {
     // `rej` = the PO's own approval rounds that ended in a rejection (rounds copied over from
     // the requisition it was made from are excluded — see poTiming). Like requisitions,
     // "Rejected" isn't a BC status: a rejected PO drops back to Open.
+    // Approval chain per PO, from BC's approval entries — the PO's own approval (rounds copied
+    // over from the requisition are excluded, see poTiming). The workflow creates one entry per
+    // required approver when the PO is sent, so the latest round's `steps` ARE the required
+    // chain: Approved = signed off, Open = that approver must approve/reject now, Created = not
+    // reached yet (turns Open once the earlier sequence approves), Rejected/Canceled.
+    // apr/fa = approvers of the final approved round / the last of them; pw = who it's waiting
+    // on (Open); rb = who rejected it in any round; snd = who sent the latest round.
     po: {
-      rows: pos.map(r => ({ ...r, rej: poTiming(r.no, !!prOfPo.get(r.no)).po.rej })),
+      rows: pos.map(r => {
+        const t = poTiming(r.no, !!prOfPo.get(r.no)).po;
+        return {
+          ...r, rej: t.rej, apr: t.apr, fa: t.fa, pw: t.pw, rb: t.rb, snd: t.snd, steps: t.steps, rounds: t.rounds,
+          sent: t.sent ? t.sent.slice(0, 10) : null, appr: t.appr ? t.appr.slice(0, 10) : null,
+        };
+      }),
       approvalsLoaded: fetched.approvals.length > 0,
     },
     variance,

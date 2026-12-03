@@ -1,7 +1,7 @@
 import { PROCUREMENT_REPORTS, getReportStatus, STATUS_TONE_COLORS } from './reportConfig.js'
 import {
   NAVY, TEAL, ORANGE, RED, DTEAL, BLUE,
-  fmtMoney, fmtInt, sumBy, daysBetween,
+  fmtMoney, fmtInt, sumBy, daysBetween, APPROVAL_CHECKS, poApprovalCheck,
   Kpi, Panel, Notice, PageHeader, DrillTable, ProcData,
 } from './shared.jsx'
 
@@ -19,8 +19,9 @@ function Body({ proc }) {
   const openPrs = prs.filter(r => r.st === 'Open' && r.d)
   const openPrAge = openPrs.length ? sumBy(openPrs, r => daysBetween(r.d, asOf)) / openPrs.length : 0
   const oc = proc.offContract
-  const approvers = new Set(etb.map(r => r.ap))
-  const withLimit = new Set(etb.filter(r => r.unl || r.lim > 0).map(r => r.ap))
+  // DOA: approval exceptions from the approval entries (see poApprovalCheck in shared.jsx).
+  const hasSteps = etb.some(r => Array.isArray(r.steps))
+  const approvalExceptions = etb.filter(r => APPROVAL_CHECKS[poApprovalCheck(r)].exception)
 
   const statusRows = PROCUREMENT_REPORTS.filter(r => !r.derived).map(r => {
     const s = getReportStatus(r, proc)
@@ -42,7 +43,12 @@ function Body({ proc }) {
           sub={proc.variance.totals.received === 0 && proc.variance.totals.invoiced === 0 ? 'Nothing received or invoiced yet' : `${fmtMoney(proc.variance.totals.invoiced)} invoiced`}
           accent={proc.variance.totals.received === 0 ? RED : DTEAL}
         />
-        <Kpi label="Approvers with a limit set" value={`${withLimit.size} of ${approvers.size}`} sub={withLimit.size === 0 ? 'DOA limits missing in Business Central' : 'Limit set or unlimited'} accent={withLimit.size === 0 ? ORANGE : DTEAL} />
+        <Kpi
+          label="DOA approval exceptions"
+          value={hasSteps ? fmtInt(approvalExceptions.length) : '—'}
+          sub={!hasSteps ? 'Added on the next sync' : approvalExceptions.length ? fmtMoney(sumBy(approvalExceptions, r => r.amt)) : 'Every released PO fully approved'}
+          accent={!hasSteps ? NAVY : approvalExceptions.length ? RED : DTEAL}
+        />
         <Kpi label="Purchase requisitions" value={fmtInt(prs.length)} sub={`${fmtMoney(sumBy(prs.filter(r => r.cur === 'ETB'), r => r.amt))}`} accent={NAVY} />
         <Kpi label="Pending PR approvals" value={fmtInt(proc.pendingPr.count)} sub={`${fmtMoney(sumBy(proc.pendingPr.rows.filter(r => r.cur === 'ETB'), r => r.amt))}`} accent={ORANGE} />
         <Kpi label="Open PRs — average age" value={`${Math.round(openPrAge)} days`} sub={`${fmtInt(openPrs.length)} open`} accent={BLUE} />

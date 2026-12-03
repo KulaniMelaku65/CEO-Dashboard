@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LabelList } from 'recharts'
 import {
   NAVY, TEAL, ORANGE, RED, DTEAL, BLUE, AXIS_TICK, GRID_STROKE, TOOLTIP_STYLE,
-  fmtMoney, fmtInt, fmtDay, truncateLabel, sumBy, daysBetween, legendFormatter,
-  Kpi, Panel, Notice, PageHeader, DrillTable, ProcData, ForeignNote,
+  fmtMoney, fmtInt, fmtDay, fmtMonth, monthAxis, truncateLabel, sumBy, daysBetween, legendFormatter,
+  Kpi, Panel, Notice, PageHeader, DrillTable, ProcData, ForeignNote, nb,
 } from './shared.jsx'
 
 const BUCKETS = [
@@ -16,6 +16,7 @@ const BUCKETS = [
 ]
 const STATUSES = [['Released', TEAL], ['Open', BLUE], ['Pending Approval', ORANGE]]
 const bucketOf = age => BUCKETS.find(b => age <= b.max).label
+const VALUE_LABEL = { fill: 'var(--tbl-fg)', fontSize: 10, fontWeight: 700 }
 
 function Body({ proc, data }) {
   const [bucket, setBucket] = useState(null)
@@ -49,6 +50,15 @@ function Body({ proc, data }) {
     filtered.reduce((m, r) => { m[r.bu] = (m[r.bu] || 0) + r.amt; return m }, {})
   ).map(([bu, total]) => ({ name: buName(bu), total })).sort((a, b) => b.total - a.total).slice(0, 10)
 
+  // Open POs by the month they were ordered (follows the age-bucket filter).
+  const byMonth = [...new Set(filtered.map(r => r.od.slice(0, 7)))].sort().map(m => {
+    const rows = filtered.filter(r => r.od.slice(0, 7) === m)
+    const row = { m, n: rows.length, total: sumBy(rows, r => r.amt) }
+    STATUSES.forEach(([s]) => { row[s] = sumBy(rows.filter(r => r.st === s), r => r.amt) })
+    row.label = `${fmtMoney(row.total, '').trim()} · ${row.n}`
+    return row
+  })
+
   const erdCount = all.filter(r => r.erd).length
   const receivedCount = all.filter(r => r.rec).length
 
@@ -74,31 +84,54 @@ function Body({ proc, data }) {
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <Panel title="Open PO value by age" subtitle="Stacked by status · click a column to filter the table and business-unit chart">
+        <Panel title="Open PO value by age" subtitle="Stacked by status · label = ETB value · number of POs · click a column to filter the table and charts">
           <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={byBucket} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} onClick={e => { if (e?.activeLabel) setBucket(b => (b === e.activeLabel ? null : e.activeLabel)) }} style={{ cursor: 'pointer' }}>
+            <BarChart data={byBucket.map(b => ({ ...b, label: b.n ? `${fmtMoney(b.total, '').trim()} · ${b.n}` : '' }))} margin={{ top: 22, right: 8, left: 0, bottom: 0 }} onClick={e => { if (e?.activeLabel) setBucket(b => (b === e.activeLabel ? null : e.activeLabel)) }} style={{ cursor: 'pointer' }}>
               <CartesianGrid stroke={GRID_STROKE} vertical={false} />
               <XAxis dataKey="bucket" tick={AXIS_TICK} axisLine={false} tickLine={false} interval={0} />
               <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={52} tickFormatter={v => fmtMoney(v, '').trim()} />
               <Tooltip {...TOOLTIP_STYLE} formatter={(v, name) => [fmtMoney(v), name]} />
               <Legend iconType="circle" iconSize={8} formatter={legendFormatter} />
-              {STATUSES.map(([s, c]) => <Bar key={s} dataKey={s} stackId="a" fill={c} />)}
+              {STATUSES.map(([s, c], i) => (
+                <Bar key={s} dataKey={s} stackId="a" fill={c}>
+                  {i === STATUSES.length - 1 && <LabelList dataKey="label" position="top" formatter={nb} style={VALUE_LABEL} />}
+                </Bar>
+              ))}
             </BarChart>
           </ResponsiveContainer>
         </Panel>
 
         <Panel title="Open value by business unit" subtitle={bucket ? `Only ${bucket}` : 'All ages'}>
           <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={buRows} layout="vertical" margin={{ top: 4, right: 24, left: 0, bottom: 0 }}>
+            <BarChart data={buRows} layout="vertical" margin={{ top: 4, right: 64, left: 0, bottom: 0 }}>
               <CartesianGrid stroke={GRID_STROKE} horizontal={false} />
               <XAxis type="number" tick={AXIS_TICK} axisLine={false} tickLine={false} tickFormatter={v => fmtMoney(v, '').trim()} />
               <YAxis type="category" dataKey="name" width={150} interval={0} tick={AXIS_TICK} axisLine={false} tickLine={false} tickFormatter={v => truncateLabel(v, 22)} />
               <Tooltip {...TOOLTIP_STYLE} formatter={v => [fmtMoney(v), 'Open value']} />
-              <Bar dataKey="total" fill={ORANGE} radius={[0, 4, 4, 0]} />
+              <Bar dataKey="total" fill={ORANGE} radius={[0, 4, 4, 0]}>
+                <LabelList dataKey="total" position="right" formatter={v => nb(fmtMoney(v))} style={VALUE_LABEL} />
+              </Bar>
             </BarChart>
           </ResponsiveContainer>
         </Panel>
       </div>
+
+      <Panel title="Open POs by month" subtitle={`By order month, stacked by status · label = open ETB value · number of POs${bucket ? ` · only ${bucket}` : ''}`}>
+        <ResponsiveContainer width="100%" height={280}>
+          <BarChart data={byMonth} margin={{ top: 22, right: 8, left: 0, bottom: 0 }}>
+            <CartesianGrid stroke={GRID_STROKE} vertical={false} />
+            <XAxis {...monthAxis('m')} />
+            <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={52} tickFormatter={v => fmtMoney(v, '').trim()} />
+            <Tooltip {...TOOLTIP_STYLE} labelFormatter={fmtMonth} formatter={(v, name) => [fmtMoney(v), name]} />
+            <Legend iconType="circle" iconSize={8} formatter={legendFormatter} />
+            {STATUSES.map(([s, c], i) => (
+              <Bar key={s} dataKey={s} stackId="a" fill={c}>
+                {i === STATUSES.length - 1 && <LabelList dataKey="label" position="top" formatter={nb} style={VALUE_LABEL} />}
+              </Bar>
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </Panel>
 
       <Panel
         title={`Oldest open POs${bucket ? ` — ${bucket}` : ''}`}
