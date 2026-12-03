@@ -82,7 +82,9 @@ function summarizeProcurement(p) {
   caveats.push("DOA (delegation of authority) is checked from Business Central approval entries: the approval workflow creates one entry per approver a PO's amount requires, so a PO is compliant when released with every step Approved by people other than its requestor. Requestor = the PO's assigned user; approval limits are set in the approval workflows.")
   if (p.offContract?.onContractLines === 0) caveats.push('No PO line references a blanket order (contract), so 100% of spend counts as outside contract — a coverage gap in the data as much as a buying-behaviour finding.')
   if (p.vendorDelivery?.count) caveats.push('Vendor on-time delivery compares the receipt posting date with the expected receipt date only (promised/requested dates are blank); many receipts are booked at purchase time, so the overall on-time rate is optimistic — the late receipts are the reliable signal. No quality/returns data exists.')
-  caveats.push('Purchase requisitions are Business Central purchase quotes; no PO feed carries a requisition reference, so PR-to-PO conversion cannot be calculated.')
+  caveats.push(p.requisitions.archiveLoaded
+    ? 'Purchase requisitions are Business Central purchase quotes. A requisition made into a PO is archived (requisitions.archivedCount); released requisition value = live + archived. Each PO links to its requisition by quote number.'
+    : 'Purchase requisitions are Business Central purchase quotes. Requisitions already made into POs are archived in BC and the archive feed was not readable in this sync, so requisition totals cover only those not yet converted.')
   Object.values(p.endpoints).forEach(e => {
     if (!e.ok) caveats.push(`${e.name} is unavailable: ${e.error}`)
     else if (e.rows === 0) caveats.push(`${e.name} is connected but returns 0 rows.`)
@@ -115,6 +117,9 @@ function summarizeProcurement(p) {
       valueETB: sum(p.requisitions.rows.filter(r => r.cur === 'ETB'), r => r.amt),
       byStatus: group(p.requisitions.rows, r => r.st, r => (r.cur === 'ETB' ? r.amt : 0)),
       withNoAmount: p.requisitions.rows.filter(r => !r.amt).length,
+      archivedCount: (p.requisitions.archived || []).length,
+      archivedReleasedValueETB: sum((p.requisitions.archived || []).filter(r => r.st === 'Released' && r.cur === 'ETB'), r => r.amt),
+      convertedToPo: (p.requisitions.archived || []).filter(r => r.pos?.length).length,
       byRequester: group(p.requisitions.rows, r => r.u, r => (r.cur === 'ETB' ? r.amt : 0), 10),
       largest: [...p.requisitions.rows].filter(r => r.cur === 'ETB').sort((a, b) => b.amt - a.amt).slice(0, 5).map(r => ({ no: r.no, payee: r.v, status: r.st, amount: r.amt })),
       pendingApproval: { count: p.pendingPr.count, valueETB: sum(p.pendingPr.rows.filter(r => r.cur === 'ETB'), r => r.amt), byRequester: group(p.pendingPr.rows, r => r.u, () => 0, 10) },
