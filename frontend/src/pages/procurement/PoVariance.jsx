@@ -184,29 +184,31 @@ function Body({ proc, data }) {
       )}
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <Panel title="By vendor" subtitle="Top 15 by ordered value">
+        <Panel title="By vendor" subtitle="Top 15 by ordered value · ETB">
           <DrillTable
             maxHeight={360}
+            minWidth={0}
             rows={v.byVendor}
             columns={[
-              { key: 'v', label: 'Vendor', align: 'left', format: x => truncateLabel(x, 30) },
+              { key: 'v', label: 'Vendor', align: 'left', wrap: true, format: x => truncateLabel(x, 40) },
               { key: 'lines', label: 'Lines' },
-              { key: 'ordered', label: 'Ordered', format: x => Math.round(x).toLocaleString() },
-              { key: 'outstanding', label: 'Outstanding', format: x => Math.round(x).toLocaleString() },
+              { key: 'ordered', label: 'Ordered', format: x => fmtMoney(x, '', 2).trim() },
+              { key: 'outstanding', label: 'Outstanding', format: x => fmtMoney(x, '', 2).trim() },
             ]}
           />
         </Panel>
-        <Panel title="Largest PO lines" subtitle="Top 25 by ordered value">
+        <Panel title="Largest PO lines" subtitle="Top 25 by ordered value · ETB">
           <DrillTable
             maxHeight={360}
+            minWidth={0}
             rows={v.topLines}
             columns={[
               { key: 'po', label: 'PO', align: 'left' },
-              { key: 'desc', label: 'Description', align: 'left', format: x => truncateLabel(x, 26) },
+              { key: 'desc', label: 'Description', align: 'left', bold: false, wrap: true, format: x => truncateLabel(x, 40) },
               { key: 'qty', label: 'Qty' },
               { key: 'qr', label: 'Recvd' },
               { key: 'qi', label: 'Invcd' },
-              { key: 'amt', label: 'Ordered', format: x => Math.round(x).toLocaleString() },
+              { key: 'amt', label: 'Ordered', format: x => fmtMoney(x, '', 2).trim() },
             ]}
           />
         </Panel>
