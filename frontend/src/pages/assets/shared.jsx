@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { assets as assetsApi } from '../../lib/api.js'
-import { Notice, fmtMonth, procYearOptions } from '../procurement/shared.jsx'
+import { Notice, fmtMonth, procYearOptions, ALL_YEARS } from '../procurement/shared.jsx'
 import { PeriodTree } from '../../components/PeriodFilterBar.jsx'
 
 // ── One shared store for every Asset Management page ─────────────────────────────
@@ -24,6 +24,8 @@ const defaultPeriod = () => ({ year: currentYear(), months: [] })
 // that span and the monthly activity rows are then narrowed to the exact months client-side.
 export function periodRange(p) {
   const now = new Date()
+  // "All years": from the earliest year the Year list offers (same floor as Procurement) to today.
+  if (p.year === ALL_YEARS) return { from: `${Math.min(...procYearOptions())}-01-01`, to: iso(now) }
   if (!p.months.length) {
     return { from: `${p.year}-01-01`, to: p.year === now.getFullYear() ? iso(now) : `${p.year}-12-31` }
   }
@@ -79,13 +81,20 @@ export function useAssetData() {
 function scopeToPeriod(data, p) {
   const ym = i => `${p.year}-${pad(i + 1)}`
   const { from, to } = periodRange(p)
+  // All years: start the month axis at the first month with any activity, not at the
+  // range floor, so the charts don't open with a run of empty years.
+  const firstActive = p.year === ALL_YEARS
+    ? data.activity.map(r => (r.periodStart || '').slice(0, 7)).filter(Boolean).sort()[0]
+    : null
   const months = p.months.length
     ? [...p.months].sort((a, b) => a - b).map(ym)
-    : monthsBetween(from, to)
+    : monthsBetween(firstActive ? `${firstActive}-01` : from, to)
   const set = new Set(months)
   const lo = Math.min(...(p.months.length ? p.months : [0])), hi = Math.max(...(p.months.length ? p.months : [0]))
   const contiguous = !p.months.length || hi - lo + 1 === p.months.length
-  const text = !p.months.length
+  const text = p.year === ALL_YEARS
+    ? `All years (${fmtMonth(months[0])} – ${fmtMonth(months[months.length - 1])})`
+    : !p.months.length
     ? (p.year === currentYear() ? `${p.year} year to date` : `${p.year}`)
     : contiguous
       ? (lo === hi ? fmtMonth(ym(lo)) : `${fmtMonth(ym(lo))} – ${fmtMonth(ym(hi))}`)
@@ -110,13 +119,14 @@ export function PeriodPicker() {
         <span className="text-[10px] font-extrabold text-muted uppercase tracking-wider">Year</span>
         <select
           value={period.year}
-          onChange={e => setPeriod({ year: Number(e.target.value), months: [] })}
+          onChange={e => setPeriod({ year: e.target.value === ALL_YEARS ? ALL_YEARS : Number(e.target.value), months: [] })}
           className="bg-white border border-border rounded-xl px-3 py-2 text-xs font-bold text-ink outline-none focus:border-navy"
         >
+          <option value={ALL_YEARS}>All years</option>
           {procYearOptions().map(y => <option key={y} value={y}>{y}</option>)}
         </select>
       </div>
-      <PeriodTree mData={mData} selected={period.months} onChange={months => setPeriod({ ...period, months })} />
+      {period.year !== ALL_YEARS && <PeriodTree mData={mData} selected={period.months} onChange={months => setPeriod({ ...period, months })} />}
       {!isDefault && (
         <button
           onClick={() => setPeriod(defaultPeriod())}
