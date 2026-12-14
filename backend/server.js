@@ -19,6 +19,7 @@ const kpiRoutes = require('./routes/kpi');
 const cashflowRoutes = require('./routes/cashflow');
 const safeeBudgetRoutes = require('./routes/safee-budget');
 const aiSettingsRoutes = require('./routes/ai-settings');
+const assetRoutes = require('./routes/assets');
 const { startScheduler } = require('./services/scheduler');
 const { runStartup }     = require('./services/startup');
 
@@ -50,6 +51,7 @@ app.use('/api/kpi', kpiRoutes);
 app.use('/api/cashflow', cashflowRoutes);
 app.use('/api/safee-budget', safeeBudgetRoutes);
 app.use('/api/ai-settings', aiSettingsRoutes);
+app.use('/api/assets', assetRoutes);
 
 // Serve the built React frontend (run `cd frontend && npm run build` first)
 const distDir = path.join(__dirname, '..', 'frontend', 'dist');

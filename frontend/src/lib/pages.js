@@ -1,5 +1,6 @@
 import { PROCUREMENT_REPORTS } from '../pages/procurement/reportConfig.js'
 import { KPI_DEPARTMENTS } from '../pages/kpi/departments.js'
+import { ASSET_PAGES } from '../pages/assets/assetConfig.js'
 
 // Central id/label/parentId registry for every dashboard page — the single source of
 // truth shared by App.jsx (which pairs each entry with its actual Page component) and
@@ -22,6 +23,8 @@ export const PAGE_REGISTRY = [
   { id: 'aging',         label: 'Aging (AR/AP)',                  parentId: 'finance' },
   { id: 'procurement',   label: 'Procurement' },
   ...PROCUREMENT_REPORTS.map(r => ({ id: r.id, label: r.title, parentId: 'procurement' })),
+  { id: 'asset-management', label: 'Asset Management' },
+  ...ASSET_PAGES.map(p => ({ id: p.id, label: p.title, parentId: 'asset-management' })),
   { id: 'kpi-dashboard', label: 'Group KPI Dashboard' },
   ...KPI_DEPARTMENTS.map(d => ({ id: d.id, label: d.name, parentId: 'kpi-dashboard' })),
   { id: 'lending',       label: 'Lending Ecosystem' },

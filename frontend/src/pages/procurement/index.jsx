@@ -12,6 +12,7 @@ import Commitments from './Commitments.jsx'
 import DoaBreach from './DoaBreach.jsx'
 import PrSummary from './PrSummary.jsx'
 import PrPending from './PrPending.jsx'
+import PoPending from './PoPending.jsx'
 import OffContract from './OffContract.jsx'
 import VendorPerformance from './VendorPerformance.jsx'
 import { PROCUREMENT_REPORTS } from './reportConfig.js'
@@ -32,6 +33,7 @@ const REAL_PAGES = {
   'procurement-compliance-doa': DoaBreach,
   'procurement-pr-summary':     PrSummary,
   'procurement-pr-pending':     PrPending,
+  'procurement-po-pending':     PoPending,
   'procurement-vendor-performance': VendorPerformance,
   'procurement-compliance-outside-contract': OffContract,
 }

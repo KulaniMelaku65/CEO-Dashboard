@@ -180,3 +180,16 @@ export const adminUsers = {
   resetPassword: (id) => req(`/api/admin/users/${id}/reset-password`, { method: 'POST' }),
   remove: (id) => req(`/api/admin/users/${id}`, { method: 'DELETE' }),
 }
+
+export const assets = {
+  // Asset & Inventory (store) dashboard — the five StoreDash* BC feeds in one call,
+  // cached server-side ~20 min. from/to (YYYY-MM-DD) scope only activity + movements;
+  // omitted means BC's default of the last 12 months.
+  get: (from, to, refresh) => {
+    const p = new URLSearchParams()
+    if (from && to) { p.set('from', from); p.set('to', to) }
+    if (refresh) p.set('refresh', '1')
+    const qs = p.toString()
+    return req(`/api/assets${qs ? `?${qs}` : ''}`)
+  },
+}

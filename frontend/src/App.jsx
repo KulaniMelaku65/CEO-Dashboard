@@ -30,6 +30,7 @@ import Tax from './pages/Tax.jsx'
 import Aging from './pages/Aging.jsx'
 import ProcurementKpiSummary from './pages/procurement/KpiSummary.jsx'
 import { PROCUREMENT_PAGE_COMPONENTS } from './pages/procurement/index.jsx'
+import { ASSET_PAGE_COMPONENTS } from './pages/assets/index.jsx'
 import KpiOverview from './pages/KpiOverview.jsx'
 import { KPI_PAGE_COMPONENTS } from './pages/kpi/index.jsx'
 import AdminUsers from './pages/AdminUsers.jsx'
@@ -45,6 +46,7 @@ const PAGE_COMPONENTS = {
   'employee-cost-detail': EmployeeCostDetail, 'employee-cost-variance': EmployeeCostVariance,
   'hr-page-review': HRPageReview, 'department-overrides': DepartmentOverrides,
   procurement: ProcurementKpiSummary, ...PROCUREMENT_PAGE_COMPONENTS,
+  ...ASSET_PAGE_COMPONENTS,
   'kpi-dashboard': KpiOverview, ...KPI_PAGE_COMPONENTS,
 }
 
