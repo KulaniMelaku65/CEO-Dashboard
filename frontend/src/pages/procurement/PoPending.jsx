@@ -17,11 +17,10 @@ const BUCKETS = [
 const PENDING = 'Pending Approval'
 const day = t => (t ? String(t).slice(0, 10) : null)
 
-// Every PO currently in "Pending Approval" — deliberately the FULL list, not scoped to the
-// Procurement year/period filter: a PO raised last year that is still waiting is exactly the
-// one this page must show. So it reads the unfiltered snapshot rather than ProcData's scoped copy.
-function Body({ data }) {
-  const proc = data.procurement
+// Every PO currently in "Pending Approval". The period filter starts on "All years" (see
+// ProcData's allYears) — a PO raised last year that is still waiting is exactly the one this
+// page must show; picking a year/period narrows the list by order date.
+function Body({ proc, data }) {
   const dimNames = data?.dimensionNames || {}
   const buName = c => (c ? dimNames[c] || c : '(none)')
   const asOf = proc.asOfDate || new Date().toISOString().slice(0, 10)
@@ -29,7 +28,7 @@ function Body({ data }) {
 
   const rows = useMemo(() => {
     // The cycle feed carries when the PO's current approval round started (waitFrom).
-    const cycle = new Map((proc.cycle?.po || []).map(c => [c.no, c]))
+    const cycle = new Map(((proc.cycleAll || proc.cycle)?.po || []).map(c => [c.no, c]))
     return (proc.po?.rows || []).filter(r => r.st === PENDING).map(r => {
       const c = cycle.get(r.no) || {}
       // Waiting since: the current approval round's start → when it was first sent → the order date.
@@ -64,7 +63,7 @@ function Body({ data }) {
       <ForeignNote rows={rows} label="POs" />
 
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        <Kpi label="Pending approval" value={fmtInt(rows.length)} sub="All POs, any year" accent={ORANGE} />
+        <Kpi label="Pending approval" value={fmtInt(rows.length)} sub="In the selected period" accent={ORANGE} />
         <Kpi label="Value (ETB)" value={fmtMoney(sumBy(etb, r => r.amt))} sub="Excl. VAT" accent={NAVY} />
         <Kpi label="Average wait" value={`${Math.round(avgAge)} days`} sub={`Oldest ${oldest} days · calendar days`} accent={BLUE} />
         <Kpi label="Waiting over 14 calendar days" value={fmtInt(over14.length)} sub={fmtMoney(sumBy(over14.filter(r => r.cur === 'ETB'), r => r.amt))} accent={RED} />
@@ -144,7 +143,7 @@ export default function PoPending({ data }) {
   return (
     <div className="space-y-4">
       <PageHeader category="PO Tracking" title="Pending PO Approvals" subtitle="Purchase orders waiting for approval" asOf={data?.asOf} />
-      <ProcData data={data} need="poSummary" noPeriodFilter>{() => <Body data={data} />}</ProcData>
+      <ProcData data={data} need="poSummary" allYears>{proc => <Body proc={proc} data={data} />}</ProcData>
     </div>
   )
 }

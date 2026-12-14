@@ -113,7 +113,7 @@ export default function PrPending({ data }) {
   return (
     <div className="space-y-4">
       <PageHeader category="PR Tracking" title="Pending PR Approvals" subtitle="Requisitions waiting for approval" asOf={data?.asOf} />
-      <ProcData data={data} need="pendingPr">{proc => <Body proc={proc} data={data} />}</ProcData>
+      <ProcData data={data} need="pendingPr" allYears>{proc => <Body proc={proc} data={data} />}</ProcData>
     </div>
   )
 }

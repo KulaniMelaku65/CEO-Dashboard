@@ -85,6 +85,7 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'Ju
 export const buildProcMonthData = year => MONTH_NAMES.map(m => ({ label: `${m} ${year}` }))
 // Years offered go back to the earliest year BC has any procurement activity for (same
 // 2024 floor Cashflow's own Year/Month filter uses) through the current calendar year.
+export const ALL_YEARS = 'all'
 export function procYearOptions() {
   const current = new Date().getFullYear()
   const years = []
@@ -310,14 +311,16 @@ export function DrillTable({ columns, rows, emptyLabel, maxHeight, minWidth = 52
 // returning zero rows — instead of rendering empty charts that look like a bug. Also
 // renders the Filter by Period control (unless `noPeriodFilter`) and re-scopes every
 // entity it hands to `children` to whatever period is selected — see applyPeriod above.
-export function ProcData({ data, need, children, noPeriodFilter }) {
+// `allYears`: offer an "All years" choice and start on it — for backlogs (pending approvals)
+// where an old item still waiting must never be hidden by the default current-year scope.
+export function ProcData({ data, need, children, noPeriodFilter, allYears }) {
   const proc = data?.procurement
   // Hooks run unconditionally (before the early returns below) per the Rules of Hooks —
   // the default year only needs procYear, which is on every snapshot regardless of
   // whether this particular entity's endpoint is ok.
-  const defaultYear = proc?.procYear || new Date().getFullYear()
+  const defaultYear = allYears ? ALL_YEARS : (proc?.procYear || new Date().getFullYear())
   const [year, setYear] = useState(defaultYear)
-  const mData = useMemo(() => buildProcMonthData(year), [year])
+  const mData = useMemo(() => buildProcMonthData(year === ALL_YEARS ? new Date().getFullYear() : year), [year])
   const sel = usePeriodSelection(mData)
 
   if (!proc) {
@@ -348,7 +351,7 @@ export function ProcData({ data, need, children, noPeriodFilter }) {
     }
   }
   const monthSet = sel.selMonths.length ? new Set(sel.selMonths) : null
-  const scoped = applyPeriod(proc, year, monthSet)
+  const scoped = year === ALL_YEARS ? { ...proc, cycleAll: proc.cycle } : applyPeriod(proc, year, monthSet)
   return (
     <>
       {!noPeriodFilter && (
@@ -357,13 +360,14 @@ export function ProcData({ data, need, children, noPeriodFilter }) {
             <span className="text-[10px] font-extrabold text-muted uppercase tracking-wider">Year</span>
             <select
               value={year}
-              onChange={e => { setYear(Number(e.target.value)); sel.setSelMonths([]) }}
+              onChange={e => { setYear(e.target.value === ALL_YEARS ? ALL_YEARS : Number(e.target.value)); sel.setSelMonths([]) }}
               className="bg-white border border-border rounded-xl px-3 py-2 text-xs font-bold text-ink outline-none focus:border-navy"
             >
+              {allYears && <option value={ALL_YEARS}>All years</option>}
               {procYearOptions().map(y => <option key={y} value={y}>{y}</option>)}
             </select>
           </div>
-          <PeriodTree mData={mData} selected={sel.selMonths} onChange={sel.setSelMonths} />
+          {year !== ALL_YEARS && <PeriodTree mData={mData} selected={sel.selMonths} onChange={sel.setSelMonths} />}
           {(sel.selMonths.length > 0 || year !== defaultYear) && (
             <button
               onClick={() => { sel.clearPeriod(); setYear(defaultYear) }}
