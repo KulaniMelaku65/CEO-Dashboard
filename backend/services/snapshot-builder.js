@@ -3025,6 +3025,8 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
     // voucher rather than through Payroll Processing Lines.
     //
     // Identity resolution:
+    //   Any date  → referenceNo (KFT####) when the narration has no ID but says
+    //               Payroll/Salary/Consultancy fee (CPVs from ~Sep 2026 put the ID there)
     //   Aug 2026+ → parse "ID No - KFT####" from paymentNarration
     //   Pre-Aug   → exact/partial match of payTo name against headcount fullName,
     //               then fall back to accountNo if it is already a KFT employee number.
@@ -3047,6 +3049,13 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
       _stdPayEmpMonths.add(`${r.employeeNo}|${pi.year}-${String(pi.month + 1).padStart(2, '0')}`);
     });
 
+    // ConsultantID|YYYY-MM for every consultant-payroll row (PayPeriod is "M-YYYY").
+    const _consPayEmpMonths = new Set();
+    (consPay || []).forEach(r => {
+      const m = String(r.PayPeriod || '').match(/^(\d{1,2})-(\d{4})$/);
+      if (r.ConsultantID && m) _consPayEmpMonths.add(`${r.ConsultantID}|${m[2]}-${m[1].padStart(2, '0')}`);
+    });
+
     const directPay = (rawDirectPay || [])
       .filter(r => {
         const d = new Date(r.voucherDate || 0);
@@ -3061,8 +3070,24 @@ async function buildSnapshot(targetDate, { bypassCache = true } = {}) {
         const narration   = String(r.paymentNarration || r.payNarration || '');
         const idMatch     = narration.match(/ID\s*No\.?\s*[-:\s]+\s*(KFT\d+)/i);
         const isAugOrLater = d >= _directPayAugCutoff;
+        // Some payroll vouchers carry the employee number in Reference No. instead of the
+        // narration (e.g. CPV23383: narration "Payroll for November 2026", Reference No.
+        // KFT1149). Reference No. is also used on non-salary vouchers (advances,
+        // reimbursements), so it only counts when the narration itself says it's pay.
+        const refNo       = String(r.referenceNo || '').trim().toUpperCase();
+        const refIsPay    = /^KFT\d+$/.test(refNo) && hcNoSet.has(refNo)
+          && /payroll|salary|consultan\w*\s*fee/i.test(narration) // "Consultancey fee" typo seen in BC
+          && !/advance|loan|reimburs/i.test(narration);
 
-        if (idMatch) {
+        if (!idMatch && refIsPay) {
+          // Reference No. vouchers can duplicate a consultant-payroll payment for the same
+          // month (e.g. CPV23267 "Salary October-2026" vs that employee's October consPay
+          // voucher). Payee-name/Account No. matching is deliberately NOT used here: every
+          // post-Aug voucher found that way was already a consPay voucher (double count).
+          const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+          if (_consPayEmpMonths.has(`${refNo}|${ym}`)) return null;
+          empNo = refNo;
+        } else if (idMatch) {
           // The narration text is free-typed in BC and not guaranteed to be a real
           // employee. Validate against hcNoSet (same check the pre-Aug fallback below
           // already does) rather than trusting the parsed ID blindly.
