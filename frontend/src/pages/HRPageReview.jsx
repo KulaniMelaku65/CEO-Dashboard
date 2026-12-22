@@ -2,7 +2,7 @@ import { useState, useMemo, Fragment } from 'react'
 import PeopleOpsFilterBar from '../components/PeopleOpsFilterBar.jsx'
 import ExportButton from '../components/ExportButton.jsx'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
-import { buildEmployeeExportRows, buildExportMeta, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
+import { buildEmployeeExportRows, buildEmploymentDates, buildExportMeta, canExportEmployees, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
 import { compareByTitleRank } from '../lib/titleRank.js'
 
 const NAVY   = '#0F5565'
@@ -39,7 +39,7 @@ function KpiBlock({ label, value, sub, accent, small }) {
   )
 }
 
-export default function HRPageReview({ data }) {
+export default function HRPageReview({ data, currentUser }) {
   const hr  = data.hr           || {}
   const rev = data.hrReview     || {}
   const ec  = data.employeeCost || {}
@@ -475,7 +475,7 @@ export default function HRPageReview({ data }) {
 
 
   const deptDisplayNames = hr.deptDisplayNames || {}
-  const exportRows = buildEmployeeExportRows(filteredPay, effectiveMonth, filteredRoster, deptDisplayNames)
+  const exportRows = buildEmployeeExportRows(filteredPay, effectiveMonth, filteredRoster, deptDisplayNames, buildEmploymentDates(hr))
   const exportMeta = buildExportMeta({ filterBU, filterType, filterVC, filterSource, effectiveMonth, deptDisplayNames })
 
   return (
@@ -487,12 +487,14 @@ export default function HRPageReview({ data }) {
             Active employees · headcount and payroll cost · all filters update instantly
           </p>
         </div>
-        <ExportButton
-          rows={exportRows}
-          columns={EMPLOYEE_EXPORT_COLUMNS}
-          meta={exportMeta}
-          filename={`hr-analysis-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
-        />
+        {canExportEmployees(currentUser) && (
+          <ExportButton
+            rows={exportRows}
+            columns={EMPLOYEE_EXPORT_COLUMNS}
+            meta={exportMeta}
+            filename={`hr-analysis-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
+          />
+        )}
       </div>
 
       {/* ── Filter bar (shared across all People & Operations pages) ── */}

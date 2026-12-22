@@ -6,7 +6,7 @@ import {
 import PeopleOpsFilterBar from '../components/PeopleOpsFilterBar.jsx'
 import ExportButton from '../components/ExportButton.jsx'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
-import { buildEmployeeExportRows, buildExportMeta, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
+import { buildEmployeeExportRows, buildEmploymentDates, buildExportMeta, canExportEmployees, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
 
 const BG      = 'var(--tbl-row-even)'   // page-colored surface (follows light/dark mode)
 const PANEL   = 'var(--tbl-row-even)'   // same as cards
@@ -43,7 +43,7 @@ const PeopleIcon = () => (
   </svg>
 )
 
-export default function PeopleHRSummary({ data }) {
+export default function PeopleHRSummary({ data, currentUser }) {
   const hr  = data.hr        || {}
   const rev = data.hrReview  || {}
 
@@ -346,7 +346,7 @@ export default function PeopleHRSummary({ data }) {
     joiners: t.joiners
   }))
 
-  const exportRows = buildEmployeeExportRows(filteredPayroll, effectiveMonth, activeEmployees, deptDisplayNames)
+  const exportRows = buildEmployeeExportRows(filteredPayroll, effectiveMonth, activeEmployees, deptDisplayNames, buildEmploymentDates(hr))
   const exportMeta = buildExportMeta({ filterBU, filterType, filterVC, filterSource, effectiveMonth, deptDisplayNames })
 
   return (
@@ -356,12 +356,14 @@ export default function PeopleHRSummary({ data }) {
           <h2 className="text-lg font-extrabold text-ink mb-0.5">People & Culture</h2>
           <p className="text-xs text-muted font-medium">Workforce & cost snapshot — headcount, turnover, and CTC by business unit</p>
         </div>
-        <ExportButton
-          rows={exportRows}
-          columns={EMPLOYEE_EXPORT_COLUMNS}
-          meta={exportMeta}
-          filename={`people-culture-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
-        />
+        {canExportEmployees(currentUser) && (
+          <ExportButton
+            rows={exportRows}
+            columns={EMPLOYEE_EXPORT_COLUMNS}
+            meta={exportMeta}
+            filename={`people-culture-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
+          />
+        )}
       </div>
 
       <PeopleOpsFilterBar data={data} />

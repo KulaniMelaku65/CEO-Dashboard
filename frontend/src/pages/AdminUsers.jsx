@@ -46,6 +46,9 @@ const TOGGLE_PAGES = PAGE_REGISTRY
 // routes/payroll-currency-corrections.js's requireFeatureAccess.
 const FEATURE_FLAGS = [
   { id: 'payroll-currency-corrections', label: 'Payroll Currency Corrections' },
+  // Employee CSV export on HR Analysis, People & Culture and Organization Mapping —
+  // checked by canExportEmployees() in lib/csvExport.js.
+  { id: 'employee-export', label: 'Employee Export' },
 ]
 const FEATURE_IDS = new Set(FEATURE_FLAGS.map(f => f.id))
 const countPages = (pageIds) => pageIds.filter(id => !FEATURE_IDS.has(id)).length

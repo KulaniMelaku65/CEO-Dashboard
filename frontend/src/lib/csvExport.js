@@ -56,7 +56,17 @@ export const EMPLOYEE_EXPORT_COLUMNS = [
 // Field names vary by caller (buName vs buCode+deptDisplayNames, virtualCompany vs vc,
 // employeeType vs type) since PeopleHRSummary and HRPageReview build their roster arrays
 // slightly differently — read whichever is present.
-export function buildEmployeeExportRows(payrollRows, effectiveMonth, activeRoster = [], deptDisplayNames = {}) {
+//
+// employmentDates (optional, from buildEmploymentDates(hr)) applies ONLY to the unpaid
+// "Not yet paid" backstop rows: an active-roster employee is listed for effectiveMonth
+// only if they were employed during it (not hired after it ended, not separated before
+// it began). Without it, activeRoster (today's live roster) leaked late joiners into
+// past months. Anyone with actual payroll cost that month is always kept, whatever their
+// recorded dates (e.g. final settlements after leaving) — so export cost totals match
+// the page. Employees with no known dates are kept too.
+export function buildEmployeeExportRows(payrollRows, effectiveMonth, activeRoster = [], deptDisplayNames = {}, employmentDates = null) {
+  const bounds = monthBounds(effectiveMonth)
+  const inMonth = (empNo) => !employmentDates || !bounds || isEmployedInMonth(employmentDates.get(empNo), bounds)
   const paidEmpNos = new Set()
 
   const paidRows = (payrollRows || [])
@@ -81,7 +91,7 @@ export function buildEmployeeExportRows(payrollRows, effectiveMonth, activeRoste
     })
 
   const unpaidRows = (activeRoster || [])
-    .filter(r => r.employeeNo && !paidEmpNos.has(r.employeeNo))
+    .filter(r => r.employeeNo && !paidEmpNos.has(r.employeeNo) && inMonth(r.employeeNo))
     .map(r => ({
       employeeId:     r.employeeNo,
       employeeName:   r.name,
@@ -110,4 +120,86 @@ export function buildExportMeta({ filterBU, filterType, filterVC, filterSource, 
     { label: 'Month', value: month || 'All' },
     { label: 'Year',  value: year  || 'All' }
   ]
+}
+
+// ── Employment-period filtering ──────────────────────────────────────────────
+
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
+  'august', 'september', 'october', 'november', 'december']
+
+// "March 2026" → { start: '2026-03-01', end: '2026-03-31' } as ISO date strings, so they
+// compare directly against the snapshot's 'YYYY-MM-DD' hire/separation dates without any
+// timezone shifting. null for anything unparseable (export then skips date filtering).
+function monthBounds(label) {
+  const [mName, yStr] = String(label || '').trim().split(/\s+/)
+  const m = MONTH_NAMES.indexOf((mName || '').toLowerCase())
+  const y = parseInt(yStr, 10)
+  if (m < 0 || !y) return null
+  const mm = String(m + 1).padStart(2, '0')
+  const lastDay = new Date(y, m + 1, 0).getDate()
+  return { start: `${y}-${mm}-01`, end: `${y}-${mm}-${String(lastDay).padStart(2, '0')}` }
+}
+
+const NULL_DATE = '0001-01-01'
+const isoDate = (v) => {
+  const s = String(v || '').slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && s > NULL_DATE ? s : null
+}
+
+// Unknown dates → treated as employed (kept), so missing data never silently drops rows.
+// A separation date earlier than the hire date means a rehire: the person counts as
+// employed in either stint, so they're only excluded for a month falling in the gap.
+function isEmployedInMonth(dates, { start, end }) {
+  if (!dates) return true
+  const { hired, separated } = dates
+  if (hired && separated && separated < hired) return !(separated < start && hired > end)
+  if (hired && hired > end) return false
+  if (separated && separated < start) return false
+  return true
+}
+
+// employeeNo → { hired, separated } from what the snapshot already carries:
+//   hr.seniorityList              — current-stint hire date of every active employee
+//   hr.turnoverByYear / turnover  — joinerRecords (hire dates) and leaverRecords
+//                                   (separation dates), covering departed staff too
+// seniorityList wins for hire date (it's the live Employee-table value); otherwise the
+// latest recorded hire / separation is kept.
+export function buildEmploymentDates(hr = {}) {
+  const dates = new Map()
+  const entry = (no) => {
+    if (!dates.has(no)) dates.set(no, { hired: null, separated: null })
+    return dates.get(no)
+  }
+  const buckets = [
+    ...Object.values(hr.turnoverByYear || {}).flat(),
+    ...(hr.turnover || [])
+  ]
+  buckets.forEach(b => {
+    ;(b?.joinerRecords || []).forEach(j => {
+      const d = isoDate(j.hired)
+      if (!j.no || !d) return
+      const e = entry(j.no)
+      if (!e.hired || d > e.hired) e.hired = d
+    })
+    ;(b?.leaverRecords || []).forEach(l => {
+      const d = isoDate(l.separated)
+      if (!l.no || !d) return
+      const e = entry(l.no)
+      if (!e.separated || d > e.separated) e.separated = d
+    })
+  })
+  ;(hr.seniorityList || []).forEach(s => {
+    const d = isoDate(s.hired)
+    if (!s.employeeNo || !d) return
+    entry(s.employeeNo).hired = d
+  })
+  return dates
+}
+
+// ── Export permission ────────────────────────────────────────────────────────
+// Granted per user from Admin → Users → "Sensitive features" (stored in
+// user_page_access like any page id). Admins always have it.
+export const EMPLOYEE_EXPORT_FEATURE_ID = 'employee-export'
+export function canExportEmployees(user) {
+  return !!user?.isAdmin || !!user?.pageIds?.includes(EMPLOYEE_EXPORT_FEATURE_ID)
 }

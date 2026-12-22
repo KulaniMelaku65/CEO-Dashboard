@@ -3,7 +3,7 @@ import PeopleOpsFilterBar from '../components/PeopleOpsFilterBar.jsx'
 import ExportButton from '../components/ExportButton.jsx'
 import { usePeopleOpsFilters } from '../context/PeopleOpsFilters.jsx'
 import { departmentOverrides, budgetSourceOverrides as bsOverrideApi, payrollCurrencyCorrections as currencyApi } from '../lib/api.js'
-import { buildEmployeeExportRows, buildExportMeta, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
+import { buildEmployeeExportRows, buildEmploymentDates, buildExportMeta, canExportEmployees, EMPLOYEE_EXPORT_COLUMNS } from '../lib/csvExport.js'
 import { compareByTitleRank } from '../lib/titleRank.js'
 
 const NAVY   = '#0F5565'
@@ -382,7 +382,7 @@ export default function DepartmentOverrides({ data, onDataRefresh, currentUser }
   const grandKifiya    = tableRows.reduce((s, r) => s + r.kifiya, 0)
   const grandSafee     = tableRows.reduce((s, r) => s + r.safee, 0)
 
-  const exportRows = buildEmployeeExportRows(filteredPay, effectiveMonth, filteredRoster, deptDisplayNames)
+  const exportRows = buildEmployeeExportRows(filteredPay, effectiveMonth, filteredRoster, deptDisplayNames, buildEmploymentDates(hr))
   const exportMeta = buildExportMeta({ filterBU, filterType, filterVC, filterSource, effectiveMonth, deptDisplayNames })
 
   const startEdit = (emp) => { setEditingNo(emp.employeeNo); setTarget(emp.sectionCode || ''); setError('') }
@@ -488,13 +488,15 @@ export default function DepartmentOverrides({ data, onDataRefresh, currentUser }
             across data syncs without modifying Business Central.
           </p>
         </div>
-        <ExportButton
-          rows={exportRows}
-          columns={EMPLOYEE_EXPORT_COLUMNS}
-          meta={exportMeta}
-          filename={`department-overrides-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
-          variant="dark"
-        />
+        {canExportEmployees(currentUser) && (
+          <ExportButton
+            rows={exportRows}
+            columns={EMPLOYEE_EXPORT_COLUMNS}
+            meta={exportMeta}
+            filename={`department-overrides-${effectiveMonth || 'export'}.csv`.replace(/\s+/g, '-')}
+            variant="dark"
+          />
+        )}
       </div>
 
       {busy && (
